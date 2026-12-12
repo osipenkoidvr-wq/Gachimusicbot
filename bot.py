@@ -57,7 +57,6 @@ class UserStates(StatesGroup):
 # Команды (/admin и т.п.) не считаются вводом в диалоге
 NOT_COMMAND = ~F.text.startswith("/")
 
-STATUS_MARK = {"ok": "", "warn": "⚠️", "none": "❌", "dup": "🔁"}
 
 
 # ─────────────────────────── HELPERS ───────────────────────────
@@ -135,6 +134,8 @@ def track_caption(t: Track, header: str = "", variants: Optional[list[dict]] = N
         info = f"{format_duration(v['duration_ms'])}" + (f" · {year}" if year else "")
         label = esc(short(f"{v['artists']} — {v['name']}", 42))
         rows.append(f"👉 <b>{c + 1}. {label}</b> · {info}" if c == current else f"{c + 1}. {label} · {info}")
+    rows.append("")
+    rows.append(f"<i>Кнопки 1–{len(variants)} — посмотреть другие варианты, затем «Выбрать».</i>")
     full = base + "\n".join(rows)
     # Лимит подписи считается по видимому тексту; HTML-теги его не занимают
     return full if len(re.sub(r"<[^>]+>", "", full)) <= CAPTION_LIMIT else base
@@ -530,7 +531,11 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             legend.append("🔁 — уже есть в твоём плейлисте, не сохранится")
         if legend:
             text += "\n\n" + "\n".join(legend)
-        text += "\n\nНажми номер, чтобы выбрать другой трек или исправить запрос."
+        text += (
+            "\n\n👇 <b>Нажми на песню</b>, если бот нашёл не ту версию: откроется карточка, "
+            "где можно выбрать другой вариант, поискать иначе или убрать песню из списка.\n"
+            "Когда всё верно — «✅ Сохранить»."
+        )
 
         save_count = savable
         if mode == "add":
@@ -543,7 +548,15 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         if len(text) > 4000:
             text = text[:3990] + "\n…"
 
-        markup = kb.summary([STATUS_MARK[s] for s in statuses], save_count)
+        entries = []
+        for n, (it, st) in enumerate(zip(items, statuses), 1):
+            if st == "none":
+                entries.append(f"❌ {n}. «{short(it['q'], 30)}» — найти иначе")
+            else:
+                t = it["cands"][it["sel"]]
+                mark = {"ok": "✏️", "warn": "⚠️", "dup": "🔁"}[st]
+                entries.append(f"{mark} {n}. {short(t['artists'] + ' — ' + t['name'], 40)}")
+        markup = kb.summary(entries, save_count)
         if edit:
             await safe_edit(message, text, markup)
         else:
