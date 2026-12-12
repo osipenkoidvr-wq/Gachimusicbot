@@ -100,19 +100,21 @@ class Keyboards:
             builder.button(text="⬅️ К списку", callback_data="bk")
         return builder.as_markup()
 
-    def summary(self, marks: list[str], save_count: int) -> InlineKeyboardMarkup:
-        """Сводка списка: сохранить + кнопка на каждый пункт для исправления."""
+    def summary(self, entries: list[str], save_count: int) -> InlineKeyboardMarkup:
+        """
+        Сводка списка: по кнопке на каждую песню (открывает её карточку для замены)
+        и «Сохранить» внизу.
+        """
         builder = InlineKeyboardBuilder()
+        for i, label in enumerate(entries):
+            builder.row(InlineKeyboardButton(text=label, callback_data=f"fx:{i}"))
         builder.row(
-            InlineKeyboardButton(text=f"✅ Сохранить ({save_count})", callback_data="sv")
+            InlineKeyboardButton(
+                text=f"✅ Сохранить {save_count} в плейлист" if save_count else "✅ Сохранять нечего",
+                callback_data="sv",
+            )
         )
-        buttons = [
-            InlineKeyboardButton(text=f"{mark}{i + 1}", callback_data=f"fx:{i}")
-            for i, mark in enumerate(marks)
-        ]
-        for i in range(0, len(buttons), 6):
-            builder.row(*buttons[i:i + 6])
-        builder.row(InlineKeyboardButton(text="❌ Отмена", callback_data="cancel"))
+        builder.row(InlineKeyboardButton(text="❌ Отменить весь список", callback_data="cancel"))
         return builder.as_markup()
 
     # ───────────── админка ─────────────
