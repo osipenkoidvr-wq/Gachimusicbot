@@ -12,7 +12,7 @@ def _short(text: str, limit: int = 58) -> str:
 
 class Keyboards:
 
-    def main_menu(self, has_legacy: bool = False) -> InlineKeyboardMarkup:
+    def main_menu(self) -> InlineKeyboardMarkup:
         """Главное меню пользователя."""
         builder = InlineKeyboardBuilder()
         builder.row(
@@ -23,23 +23,15 @@ class Keyboards:
             InlineKeyboardButton(text="🗑 Удалить песню", callback_data="delete_song"),
             InlineKeyboardButton(text="🗑🗑 Очистить всё", callback_data="clear_playlist")
         )
-        if has_legacy:
-            builder.row(
-                InlineKeyboardButton(text="🔗 Найти в Spotify старые песни", callback_data="relink")
-            )
         return builder.as_markup()
 
-    def playlist_actions(self, has_legacy: bool = False) -> InlineKeyboardMarkup:
+    def playlist_actions(self) -> InlineKeyboardMarkup:
         """Меню действий при просмотре плейлиста."""
         builder = InlineKeyboardBuilder()
         builder.row(
             InlineKeyboardButton(text="➕ Добавить", callback_data="add_song"),
             InlineKeyboardButton(text="🗑 Удалить", callback_data="delete_song")
         )
-        if has_legacy:
-            builder.row(
-                InlineKeyboardButton(text="🔗 Найти в Spotify старые песни", callback_data="relink")
-            )
         builder.row(
             InlineKeyboardButton(text="🏠 Главное меню", callback_data="back_to_menu")
         )
@@ -130,10 +122,6 @@ class Keyboards:
                 text="🔀 Порядок: вперемешку" if order_mode == "shuffle" else "🔁 Порядок: по кругу",
                 callback_data="adm_order",
             ),
-        )
-        builder.row(
-            InlineKeyboardButton(text="🔗 Автопривязка старых", callback_data="adm_autolink"),
-            InlineKeyboardButton(text="📣 Попросить привязать", callback_data="adm_remind_relink"),
         )
         return builder.as_markup()
 

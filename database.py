@@ -183,29 +183,6 @@ class Database:
             )
             await db.commit()
 
-    async def link_song(self, song_id: int, user_id: int, track):
-        """Привязывает старую текстовую песню к треку Spotify."""
-        async with self.connect() as db:
-            await db.execute(
-                "UPDATE songs SET title = ?, spotify_uri = ?, artists = ?, track_name = ?, "
-                "duration_ms = ?, spotify_url = ? WHERE id = ? AND user_id = ?",
-                (track.title, *_track_values(track), song_id, user_id),
-            )
-            await db.commit()
-
-    async def get_legacy_songs(self, user_id: Optional[int] = None) -> list[dict]:
-        """Песни без привязки к Spotify (добавленные текстом)."""
-        sql = f"SELECT {SONG_FIELDS} FROM songs WHERE spotify_uri IS NULL"
-        args: tuple = ()
-        if user_id is not None:
-            sql += " AND user_id = ?"
-            args = (user_id,)
-        sql += " ORDER BY user_id, added_at, id"
-        async with self.connect() as db:
-            db.row_factory = aiosqlite.Row
-            async with db.execute(sql, args) as cur:
-                return [dict(r) for r in await cur.fetchall()]
-
     async def delete_song(self, song_id: int, user_id: int):
         """Удаляет конкретную песню (с проверкой принадлежности)."""
         async with self.connect() as db:

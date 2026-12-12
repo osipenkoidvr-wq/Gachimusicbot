@@ -116,7 +116,7 @@ def build_report(rep: dict) -> str:
     ]
     if rep["legacy"]:
         lines.append(
-            f"⚠️ Не вошли {rep['legacy']} песен, добавленных текстом и не найденных в Spotify."
+            f"📝 Не вошли {rep['legacy']} старых песен, добавленных текстом."
         )
     lines += ["", f"🔗 {html.escape(rep['url'] or '')}"]
     return "\n".join(lines)
@@ -215,7 +215,7 @@ async def check_deadline(bot: Bot, db: Database, spotify: Optional[SpotifyClient
             counts = await db.get_user_counts()
             targets = [
                 uid for uid, c in counts.items()
-                if c["total"] < limit or c["legacy"] > 0
+                if c["total"] < limit
             ]
             for uid in targets:
                 c = counts[uid]
@@ -223,12 +223,7 @@ async def check_deadline(bot: Bot, db: Database, spotify: Optional[SpotifyClient
                     f"⏰ <b>Приём песен закроется {fmt_local(deadline)}</b>\n\n"
                     f"📊 У тебя {c['total']}/{limit} песен."
                 )
-                if c["legacy"]:
-                    text += (
-                        f"\n📝 {c['legacy']} из них добавлены текстом и не попадут в плейлист, "
-                        f"пока не выберешь трек в Spotify."
-                    )
-                await broadcast(bot, [uid], text, menu_markup(c["legacy"] > 0))
+                await broadcast(bot, [uid], text, menu_markup())
             logger.info("⏰ Напоминания отправлены: %s", len(targets))
 
     # Дедлайн наступил

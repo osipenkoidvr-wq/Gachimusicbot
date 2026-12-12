@@ -169,12 +169,11 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             return f"⏰ Приём песен до {fmt_local(deadline)}"
         return ""
 
-    async def get_playlist_text(user_id: int) -> tuple[str, bool]:
+    async def get_playlist_text(user_id: int) -> str:
         """Формирует текст плейлиста пользователя."""
         songs = await db.get_songs(user_id)
         limit = await db.get_limit()
         count = len(songs)
-        legacy = sum(1 for s in songs if not s.get("spotify_uri"))
 
         if not songs:
             songs_text = "  🎵 Плейлист пуст. Добавьте первую песню!\n"
@@ -187,34 +186,28 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             f"📊 Прогресс: {count}/{limit}\n"
             f"{build_progress_bar(count, limit)}"
         )
-        if legacy:
-            text += (
-                f"\n\n📝 — добавлены текстом ({legacy} шт.) и не попадут в плейлист Spotify. "
-                f"Нажми «🔗 Найти в Spotify старые песни»."
-            )
         status = await status_line()
         if status:
             text += f"\n\n{status}"
         if len(text) > 4000:
             text = text[:3990] + "\n…"
-        return text, legacy > 0
+        return text
 
-    async def menu_text(user_id: int, header: str) -> tuple[str, bool]:
+    async def menu_text(user_id: int, header: str) -> str:
         songs = await db.get_songs(user_id)
         limit = await db.get_limit()
-        legacy = sum(1 for s in songs if not s.get("spotify_uri"))
         text = f"{header}\n\n📊 Плейлист: {len(songs)}/{limit}\n{build_progress_bar(len(songs), limit)}"
         status = await status_line()
         if status:
             text += f"\n\n{status}"
-        return text, legacy > 0
+        return text
 
     async def send_menu(message: Message, user_id: int, header: str, edit: bool = False):
-        text, has_legacy = await menu_text(user_id, header)
+        text = await menu_text(user_id, header)
         if edit:
-            await safe_edit(message, text, kb.main_menu(has_legacy))
+            await safe_edit(message, text, kb.main_menu())
         else:
-            await message.answer(text, reply_markup=kb.main_menu(has_legacy), parse_mode="HTML")
+            await message.answer(text, reply_markup=kb.main_menu(), parse_mode="HTML")
 
     async def closed_guard_call(call: CallbackQuery) -> bool:
         if await db.is_adding_closed():
@@ -232,7 +225,6 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         limit = await db.get_limit()
         songs = await db.get_songs(user_id)
         count = len(songs)
-        has_legacy = any(not s.get("spotify_uri") for s in songs)
 
         text = (
             f"🎵 Добро пожаловать, {name}!\n\n"
@@ -246,7 +238,7 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         if status:
             text += f"\n\n{status}"
         text += "\n\nИспользуй кнопки ниже для управления плейлистом 👇"
-        await message.answer(text, reply_markup=kb.main_menu(has_legacy), parse_mode="HTML")
+        await message.answer(text, reply_markup=kb.main_menu(), parse_mode="HTML")
 
     @dp.message(Command("help"))
     async def cmd_help(message: Message):
@@ -271,14 +263,14 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
     @dp.message(Command("playlist"))
     async def cmd_playlist(message: Message, state: FSMContext):
         await state.clear()
-        text, has_legacy = await get_playlist_text(message.from_user.id)
-        await message.answer(text, reply_markup=kb.playlist_actions(has_legacy), parse_mode="HTML")
+        text = await get_playlist_text(message.from_user.id)
+        await message.answer(text, reply_markup=kb.playlist_actions(), parse_mode="HTML")
 
     @dp.callback_query(F.data == "view_playlist")
     async def cb_view_playlist(call: CallbackQuery, state: FSMContext):
         await state.clear()
-        text, has_legacy = await get_playlist_text(call.from_user.id)
-        await safe_edit(call.message, text, kb.playlist_actions(has_legacy))
+        text = await get_playlist_text(call.from_user.id)
+        await safe_edit(call.message, text, kb.playlist_actions())
         await call.answer()
 
     # ───────────── добавление ─────────────
@@ -486,7 +478,7 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
                 lines.append(f"      ↳ запрос: «{esc(short(it['q'], 50))}»")
 
         savable = sum(1 for st in statuses if st in ("ok", "warn"))
-        header = "🔗 <b>Старые песни → Spotify</b>" if mode == "relink" else "📋 <b>Проверь список</b>"
+        header = "📋 <b>Проверь список</b>"
         text = header + "\n\n" + "\n".join(lines)
 
         legend = []
@@ -524,41 +516,27 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         none = dups = no_room = 0
         saved: list[Track] = []
 
-        if mode in ("add", "single"):
-            if await db.is_adding_closed():
-                await state.clear()
-                await message.answer("🔒 Приём песен закрыт.")
-                return
-            remaining = await db.get_limit() - len(songs)
-            to_add = []
-            for it in items:
-                if it["sel"] < 0:
-                    none += 1
-                    continue
-                t = Track.from_dict(it["cands"][it["sel"]])
-                if t.uri in existing:
-                    dups += 1
-                    continue
-                if len(to_add) >= remaining:
-                    no_room += 1
-                    continue
-                existing.add(t.uri)
-                to_add.append((t.title, t))
-                saved.append(t)
-            await db.add_songs(user_id, to_add)
-        else:  # relink
-            for it in items:
-                if it["sel"] < 0:
-                    none += 1
-                    continue
-                t = Track.from_dict(it["cands"][it["sel"]])
-                if t.uri in existing:
-                    dups += 1
-                    continue
-                existing.add(t.uri)
-                await db.link_song(it["song_id"], user_id, t)
-                saved.append(t)
-
+        if await db.is_adding_closed():
+            await state.clear()
+            await message.answer("🔒 Приём песен закрыт.")
+            return
+        remaining = await db.get_limit() - len(songs)
+        to_add = []
+        for it in items:
+            if it["sel"] < 0:
+                none += 1
+                continue
+            t = Track.from_dict(it["cands"][it["sel"]])
+            if t.uri in existing:
+                dups += 1
+                continue
+            if len(to_add) >= remaining:
+                no_room += 1
+                continue
+            existing.add(t.uri)
+            to_add.append((t.title, t))
+            saved.append(t)
+        await db.add_songs(user_id, to_add)
         await state.clear()
 
         if mode == "single" and len(saved) == 1:
@@ -568,12 +546,11 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         elif mode == "single" and no_room:
             header = "❌ Плейлист уже заполнен."
         else:
-            verb = "Найдено в Spotify" if mode == "relink" else "Сохранено"
-            header = f"✅ {verb}: {len(saved)}"
+            header = f"✅ Сохранено: {len(saved)}"
             if dups:
                 header += f"\n🔁 Пропущено дублей: {dups}"
             if none:
-                header += f"\n❌ Не найдено: {none}" + (" (остались текстом)" if mode == "relink" else "")
+                header += f"\n❌ Не найдено: {none}"
             if no_room:
                 header += f"\n✂️ Не хватило мест: {no_room}"
         await send_menu(message, user_id, header, edit=edit)
@@ -681,8 +658,6 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         except SpotifyError as e:
             await message.answer(spotify_error_text(e))
             return
-        if "song_id" in items[i]:
-            new_item["song_id"] = items[i]["song_id"]
         if not new_item["cands"]:
             await message.answer(
                 f"🤷 Ничего не нашёл по «{esc(new_item['q'])}». Попробуй ещё раз:",
@@ -752,40 +727,6 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         await call.answer()
         await save_items(call.message, state, call.from_user.id, data["items"],
                          data.get("mode") or "add", edit=True)
-
-    # ───────────── привязка старых текстовых песен ─────────────
-
-    @dp.callback_query(F.data == "relink")
-    async def cb_relink(call: CallbackQuery, state: FSMContext):
-        if spotify is None:
-            await call.answer("Spotify пока не подключён.", show_alert=True)
-            return
-        if await closed_guard_call(call):
-            return
-        legacy = await db.get_legacy_songs(call.from_user.id)
-        if not legacy:
-            await call.answer("Все песни уже найдены в Spotify 👍", show_alert=True)
-            return
-        await call.answer()
-        await state.clear()
-        batch = legacy[:Config.BULK_MAX]
-        lines, extra = [], []
-        for s in batch:
-            parsed = parse_input(s["title"])
-            if parsed:
-                lines.append(parsed[0])
-                extra.append({"song_id": s["id"], "q": s["title"]})
-        progress = await safe_edit(call.message, f"🔍 Ищу в Spotify: 0/{len(lines)}…")
-        items, note = await resolve_many(progress, lines, extra)
-        if len(legacy) > len(batch):
-            note = (note + "\n" if note else "") + \
-                f"Остальные {len(legacy) - len(batch)} — после сохранения нажми кнопку ещё раз."
-        if not items:
-            await safe_edit(progress, note or "⚠️ Ничего не получилось.", kb.main_menu(True))
-            return
-        await state.set_state(UserStates.reviewing)
-        await state.set_data({"mode": "relink", "items": items, "note": note})
-        await show_summary(progress, state, call.from_user.id, edit=True)
 
     # ───────────── удаление ─────────────
 
@@ -888,7 +829,7 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         text = (
             "🔐 <b>Панель администратора</b>\n\n"
             f"👥 Пользователей: {stats['users']}\n"
-            f"🎵 Песен: {stats['songs']} (в Spotify: {stats['linked']}, текстом: {stats['legacy']})\n"
+            f"🎵 Песен: {stats['songs']}" + (f" (из них старых текстом: {stats['legacy']})" if stats['legacy'] else "") + "\n"
             f"⏱ Длительность: {format_duration(stats['duration_ms'], long=True)}\n"
             f"📊 Лимит плейлиста: {limit}\n"
             f"⏰ Дедлайн: {dl_text}\n"
@@ -1121,86 +1062,6 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             "🔀 Треки будут перемешаны" if new_mode == "shuffle"
             else "🔁 По одной песне от каждого по кругу"
         )
-
-    # ── Старые текстовые песни ──
-    @dp.callback_query(F.data == "adm_autolink")
-    async def adm_autolink(call: CallbackQuery):
-        if not await admin_only(call):
-            return
-        if spotify is None:
-            await call.answer("Spotify не подключён.", show_alert=True)
-            return
-        legacy = await db.get_legacy_songs()
-        if not legacy:
-            await call.answer("Текстовых песен нет 👍", show_alert=True)
-            return
-        await call.answer()
-        msg = await safe_edit(call.message, f"⏳ Ищу в Spotify {len(legacy)} песен…")
-
-        linked = unsure = not_found = 0
-        note = ""
-        user_uris: dict[int, set] = {}
-        for n, s in enumerate(legacy, 1):
-            uid = s["user_id"]
-            if uid not in user_uris:
-                user_uris[uid] = {x["spotify_uri"] for x in await db.get_songs(uid) if x.get("spotify_uri")}
-            parsed = parse_input(s["title"])
-            if not parsed:
-                not_found += 1
-                continue
-            try:
-                item = await resolve_line(parsed[0])
-            except SpotifyError as e:
-                note = "\n\n" + spotify_error_text(e) + f" Обработано {n - 1} из {len(legacy)}."
-                break
-            if item["sel"] < 0:
-                not_found += 1
-            elif item["link"] or item["score"] >= CONFIDENT:
-                t = Track.from_dict(item["cands"][0])
-                if t.uri in user_uris[uid]:
-                    unsure += 1
-                else:
-                    user_uris[uid].add(t.uri)
-                    await db.link_song(s["id"], uid, t)
-                    linked += 1
-            else:
-                unsure += 1
-            if n % 10 == 0:
-                await safe_edit(msg, f"⏳ Ищу в Spotify: {n}/{len(legacy)}…")
-            await asyncio.sleep(0.15)
-
-        await safe_edit(
-            msg,
-            "🔗 <b>Автопривязка</b>\n\n"
-            f"✅ Найдено уверенно: {linked}\n"
-            f"⚠️ Не уверен: {unsure}\n"
-            f"❌ Не найдено: {not_found}\n\n"
-            "Сомнительные и ненайденные остались текстом — авторы могут выбрать трек сами "
-            "(кнопка «📣 Попросить привязать»)." + note,
-            kb.admin_back(),
-        )
-
-    @dp.callback_query(F.data == "adm_remind_relink")
-    async def adm_remind_relink(call: CallbackQuery):
-        if not await admin_only(call):
-            return
-        counts = await db.get_user_counts()
-        targets = [uid for uid, c in counts.items() if c["legacy"] > 0]
-        if not targets:
-            await call.answer("Текстовых песен нет 👍", show_alert=True)
-            return
-        await call.answer("📨 Рассылаю…")
-        sent = failed = 0
-        for uid in targets:
-            s, f = await broadcast(
-                call.bot, [uid],
-                f"🔗 У тебя {counts[uid]['legacy']} песен добавлены текстом — бот не знает, "
-                "какой именно трек ты имел в виду, и они не попадут в плейлист.\n\n"
-                "Нажми «🔗 Найти в Spotify старые песни» и проверь варианты 👇",
-                kb.main_menu(True),
-            )
-            sent, failed = sent + s, failed + f
-        await call.message.answer(f"📨 Разослано: {sent}, не доставлено: {failed}")
 
 
 # ────────────────────── MAIN ──────────────────────────
