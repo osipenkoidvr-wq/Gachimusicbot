@@ -2,19 +2,42 @@
 # -*- coding: utf-8 -*-
 # Music Playlist Bot — database.py
 
-import aiosqlite
 import logging
+from typing import Iterable, Optional
+
+import aiosqlite
 
 logger = logging.getLogger(__name__)
+
+# Колонки, добавленные для Spotify. Старые базы мигрируются автоматически.
+SONG_EXTRA_COLUMNS = {
+    "spotify_uri": "TEXT",
+    "artists": "TEXT",
+    "track_name": "TEXT",
+    "duration_ms": "INTEGER",
+    "spotify_url": "TEXT",
+}
+
+SONG_FIELDS = "id, user_id, title, added_at, spotify_uri, artists, track_name, duration_ms, spotify_url"
+
+
+def _track_values(track) -> tuple:
+    if track is None:
+        return (None, None, None, None, None)
+    return (track.uri, track.artists, track.name, track.duration_ms, track.url)
 
 
 class Database:
     def __init__(self, db_path: str):
         self.db_path = db_path
 
+    def connect(self):
+        return aiosqlite.connect(self.db_path)
+
     async def init(self):
-        """Создаёт таблицы при первом запуске."""
-        async with aiosqlite.connect(self.db_path) as db:
+        """Создаёт таблицы при первом запуске и мигрирует старую схему."""
+        async with self.connect() as db:
+            await db.execute("PRAGMA journal_mode=WAL")
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS users (
                     user_id   INTEGER PRIMARY KEY,
@@ -37,116 +60,217 @@ class Database:
                     value TEXT NOT NULL
                 )
             """)
-            # Дефолтный лимит = 30
             await db.execute("""
-                INSERT OR IGNORE INTO settings (key, value)
-                VALUES ('max_songs', '30')
+                CREATE TABLE IF NOT EXISTS fsm (
+                    key   TEXT PRIMARY KEY,
+                    state TEXT,
+                    data  TEXT
+                )
             """)
+            # Миграция: новые колонки для Spotify
+            async with db.execute("PRAGMA table_info(songs)") as cur:
+                existing = {row[1] for row in await cur.fetchall()}
+            for col, col_type in SONG_EXTRA_COLUMNS.items():
+                if col not in existing:
+                    await db.execute(f"ALTER TABLE songs ADD COLUMN {col} {col_type}")
+                    logger.info("🛠 Миграция: добавлена колонка songs.%s", col)
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_songs_user ON songs(user_id)")
+            # Дефолтный лимит = 30
+            await db.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES ('max_songs', '30')"
+            )
             await db.commit()
         logger.info("✅ База данных инициализирована: %s", self.db_path)
 
-    async def ensure_user(self, user_id: int, username: str | None):
-        """Создаёт запись пользователя, если её нет."""
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)",
-                (user_id, username)
-            )
-            # Обновляем username если изменился
-            await db.execute(
-                "UPDATE users SET username = ? WHERE user_id = ?",
-                (username, user_id)
-            )
+    # ───────────── настройки ─────────────
+
+    async def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        async with self.connect() as db:
+            async with db.execute("SELECT value FROM settings WHERE key = ?", (key,)) as cur:
+                row = await cur.fetchone()
+                return row[0] if row else default
+
+    async def set_setting(self, key: str, value: Optional[str]):
+        async with self.connect() as db:
+            if value is None:
+                await db.execute("DELETE FROM settings WHERE key = ?", (key,))
+            else:
+                await db.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, str(value)),
+                )
             await db.commit()
 
     async def get_limit(self) -> int:
         """Возвращает текущий лимит песен в плейлисте."""
-        async with aiosqlite.connect(self.db_path) as db:
-            async with db.execute(
-                "SELECT value FROM settings WHERE key = 'max_songs'"
-            ) as cursor:
-                row = await cursor.fetchone()
-                return int(row[0]) if row else 30
+        value = await self.get_setting("max_songs", "30")
+        return int(value)
 
     async def set_limit(self, new_limit: int):
         """Устанавливает новый лимит песен."""
-        async with aiosqlite.connect(self.db_path) as db:
+        await self.set_setting("max_songs", str(new_limit))
+
+    async def is_adding_closed(self) -> bool:
+        return await self.get_setting("adding_closed", "0") == "1"
+
+    # ───────────── пользователи ─────────────
+
+    async def ensure_user(self, user_id: int, username: Optional[str]):
+        """Создаёт запись пользователя, если её нет, и обновляет username."""
+        async with self.connect() as db:
             await db.execute(
-                "UPDATE settings SET value = ? WHERE key = 'max_songs'",
-                (str(new_limit),)
+                "INSERT INTO users (user_id, username) VALUES (?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET username = excluded.username "
+                "WHERE users.username IS NOT excluded.username",
+                (user_id, username),
             )
             await db.commit()
+
+    async def get_all_user_ids(self) -> list[int]:
+        async with self.connect() as db:
+            async with db.execute("SELECT user_id FROM users ORDER BY joined_at") as cur:
+                return [r[0] for r in await cur.fetchall()]
+
+    async def get_user_counts(self) -> dict[int, dict]:
+        """{user_id: {"total": N, "legacy": M}} для всех пользователей."""
+        async with self.connect() as db:
+            async with db.execute("""
+                SELECT u.user_id,
+                       COUNT(s.id),
+                       SUM(CASE WHEN s.id IS NOT NULL AND s.spotify_uri IS NULL THEN 1 ELSE 0 END)
+                FROM users u LEFT JOIN songs s ON s.user_id = u.user_id
+                GROUP BY u.user_id
+            """) as cur:
+                return {
+                    r[0]: {"total": r[1] or 0, "legacy": r[2] or 0}
+                    for r in await cur.fetchall()
+                }
+
+    # ───────────── песни ─────────────
 
     async def get_songs(self, user_id: int) -> list[dict]:
         """Возвращает список песен пользователя."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self.connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
-                "SELECT id, title, added_at FROM songs WHERE user_id = ? ORDER BY added_at ASC",
-                (user_id,)
+                f"SELECT {SONG_FIELDS} FROM songs WHERE user_id = ? ORDER BY added_at, id",
+                (user_id,),
             ) as cursor:
-                rows = await cursor.fetchall()
-                return [dict(r) for r in rows]
+                return [dict(r) for r in await cursor.fetchall()]
 
-    async def add_song(self, user_id: int, title: str):
-        """Добавляет песню в плейлист пользователя."""
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "INSERT INTO songs (user_id, title) VALUES (?, ?)",
-                (user_id, title)
+    async def count_songs(self, user_id: int) -> int:
+        async with self.connect() as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM songs WHERE user_id = ?", (user_id,)
+            ) as cur:
+                return (await cur.fetchone())[0]
+
+    async def add_song(self, user_id: int, title: str, track=None):
+        """Добавляет песню (track — объект spotify.Track или None для текста)."""
+        await self.add_songs(user_id, [(title, track)])
+
+    async def add_songs(self, user_id: int, items: Iterable[tuple]):
+        """Добавляет несколько песен одной транзакцией: [(title, track|None), ...]."""
+        rows = [(user_id, title, *_track_values(track)) for title, track in items]
+        if not rows:
+            return
+        async with self.connect() as db:
+            await db.executemany(
+                "INSERT INTO songs (user_id, title, spotify_uri, artists, track_name, "
+                "duration_ms, spotify_url) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                rows,
             )
             await db.commit()
 
+    async def link_song(self, song_id: int, user_id: int, track):
+        """Привязывает старую текстовую песню к треку Spotify."""
+        async with self.connect() as db:
+            await db.execute(
+                "UPDATE songs SET title = ?, spotify_uri = ?, artists = ?, track_name = ?, "
+                "duration_ms = ?, spotify_url = ? WHERE id = ? AND user_id = ?",
+                (track.title, *_track_values(track), song_id, user_id),
+            )
+            await db.commit()
+
+    async def get_legacy_songs(self, user_id: Optional[int] = None) -> list[dict]:
+        """Песни без привязки к Spotify (добавленные текстом)."""
+        sql = f"SELECT {SONG_FIELDS} FROM songs WHERE spotify_uri IS NULL"
+        args: tuple = ()
+        if user_id is not None:
+            sql += " AND user_id = ?"
+            args = (user_id,)
+        sql += " ORDER BY user_id, added_at, id"
+        async with self.connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(sql, args) as cur:
+                return [dict(r) for r in await cur.fetchall()]
+
     async def delete_song(self, song_id: int, user_id: int):
         """Удаляет конкретную песню (с проверкой принадлежности)."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self.connect() as db:
             await db.execute(
-                "DELETE FROM songs WHERE id = ? AND user_id = ?",
-                (song_id, user_id)
+                "DELETE FROM songs WHERE id = ? AND user_id = ?", (song_id, user_id)
             )
             await db.commit()
 
     async def clear_playlist(self, user_id: int):
         """Очищает весь плейлист пользователя."""
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "DELETE FROM songs WHERE user_id = ?",
-                (user_id,)
-            )
+        async with self.connect() as db:
+            await db.execute("DELETE FROM songs WHERE user_id = ?", (user_id,))
             await db.commit()
+
+    async def get_songs_for_build(self) -> list[dict]:
+        """Все привязанные к Spotify песни в порядке добавления."""
+        async with self.connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT id, user_id, spotify_uri, duration_ms FROM songs "
+                "WHERE spotify_uri IS NOT NULL ORDER BY user_id, added_at, id"
+            ) as cur:
+                return [dict(r) for r in await cur.fetchall()]
 
     async def get_all_playlists(self) -> list[dict]:
         """Возвращает все плейлисты всех пользователей (для админа)."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self.connect() as db:
             db.row_factory = aiosqlite.Row
-            async with db.execute("SELECT user_id, username FROM users ORDER BY joined_at") as cur:
+            async with db.execute(
+                "SELECT user_id, username FROM users ORDER BY joined_at"
+            ) as cur:
                 users = await cur.fetchall()
 
             result = []
             for user in users:
                 uid = user["user_id"]
                 async with db.execute(
-                    "SELECT id, title, added_at FROM songs WHERE user_id = ? ORDER BY added_at",
-                    (uid,)
+                    f"SELECT {SONG_FIELDS} FROM songs WHERE user_id = ? ORDER BY added_at, id",
+                    (uid,),
                 ) as scur:
-                    songs = await scur.fetchall()
-
+                    songs = [dict(s) for s in await scur.fetchall()]
                 result.append({
                     "user_id": uid,
                     "username": user["username"],
                     "songs": [s["title"] for s in songs],
-                    "songs_full": [
-                        {"title": s["title"], "added_at": s["added_at"]}
-                        for s in songs
-                    ]
+                    "songs_full": songs,
                 })
             return result
 
     async def get_global_stats(self) -> dict:
         """Возвращает глобальную статистику для админа."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self.connect() as db:
             async with db.execute("SELECT COUNT(*) FROM users") as c:
                 users_count = (await c.fetchone())[0]
-            async with db.execute("SELECT COUNT(*) FROM songs") as c:
-                songs_count = (await c.fetchone())[0]
-        return {"users": users_count, "songs": songs_count}
+            async with db.execute("""
+                SELECT COUNT(*),
+                       SUM(CASE WHEN spotify_uri IS NOT NULL THEN 1 ELSE 0 END),
+                       COALESCE(SUM(duration_ms), 0)
+                FROM songs
+            """) as c:
+                songs_count, linked, duration = await c.fetchone()
+        return {
+            "users": users_count,
+            "songs": songs_count,
+            "linked": linked or 0,
+            "legacy": songs_count - (linked or 0),
+            "duration_ms": duration or 0,
+        }
