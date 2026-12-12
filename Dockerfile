@@ -1,32 +1,25 @@
 # Music Playlist Bot — Dockerfile
+# Используется, если на Bothost включено «Использовать собственный Dockerfile»
+# или при запуске через docker-compose (Synology NAS).
 
 FROM python:3.11-slim
 
-# Метаданные
 LABEL maintainer="Music Playlist Bot"
-LABEL version="1.0"
+LABEL version="2.0"
 
-# Рабочая директория
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
 WORKDIR /app
 
-# Копируем зависимости
 COPY requirements.txt .
+RUN pip install --upgrade pip && pip install -r requirements.txt
 
-# Устанавливаем зависимости
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+# Исходный код (все модули бота)
+COPY *.py ./
 
-# Копируем исходный код
-COPY bot.py .
-COPY database.py .
-COPY keyboards.py .
-COPY config.py .
-
-# Создаём папку для БД
-RUN mkdir -p /app/data
-
-# Точка монтирования данных
+# Папка для базы — на Bothost /app/data сохраняется между обновлениями
+RUN mkdir -p /app/data && chmod 777 /app/data
 VOLUME ["/app/data"]
 
-# Запуск бота
-CMD ["python", "-u", "bot.py"] 
+CMD ["python", "-u", "bot.py"]
