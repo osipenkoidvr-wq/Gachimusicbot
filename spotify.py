@@ -12,7 +12,7 @@ import asyncio
 import base64
 import logging
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, fields
 from typing import Awaitable, Callable, Optional
 
 import aiohttp
@@ -54,23 +54,36 @@ class Track:
     album: str
     duration_ms: int
     url: str
+    # Для карточки трека
+    image: str = ""            # обложка альбома (самая крупная)
+    release_date: str = ""     # «1975-10-31», «1975-10» или «1975»
+    album_type: str = ""       # album / single / compilation
+    explicit: bool = False
 
     @classmethod
     def from_api(cls, d: dict) -> "Track":
+        album = d.get("album") or {}
+        images = sorted(album.get("images") or [], key=lambda im: im.get("width") or 0, reverse=True)
         return cls(
             id=d["id"],
             uri=d["uri"],
             name=d.get("name") or "",
             artists=", ".join(a.get("name", "") for a in d.get("artists") or []),
-            album=(d.get("album") or {}).get("name") or "",
+            album=album.get("name") or "",
             duration_ms=int(d.get("duration_ms") or 0),
             url=(d.get("external_urls") or {}).get("spotify")
                 or f"https://open.spotify.com/track/{d['id']}",
+            image=images[0]["url"] if images and images[0].get("url") else "",
+            release_date=album.get("release_date") or "",
+            album_type=album.get("album_type") or "",
+            explicit=bool(d.get("explicit")),
         )
 
     @classmethod
     def from_dict(cls, d: dict) -> "Track":
-        return cls(**d)
+        # Черновики, сохранённые старой версией, могут не содержать новых полей
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in known})
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -82,6 +95,10 @@ class Track:
     @property
     def duration(self) -> str:
         return format_duration(self.duration_ms)
+
+    @property
+    def year(self) -> str:
+        return self.release_date[:4] if self.release_date else ""
 
 
 def format_duration(ms: int, long: bool = False) -> str:

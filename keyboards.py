@@ -54,15 +54,34 @@ class Keyboards:
 
     # ───────────── выбор трека ─────────────
 
-    def candidates(self, idx: int, tracks: list[dict], single: bool, selected: int = -1) -> InlineKeyboardMarkup:
-        """Варианты трека для пункта idx. single — добавление одной песни."""
+    def track_card(self, idx: int, total: int, current: int, single: bool,
+                   selected: int = -1) -> InlineKeyboardMarkup:
+        """Карточка варианта: номера для переключения, выбор, исправление."""
         builder = InlineKeyboardBuilder()
-        for c, t in enumerate(tracks):
-            minutes, sec = divmod(int(t["duration_ms"]) // 1000, 60)
-            label = _short(f"{t['artists']} — {t['name']}", 52) + f" · {minutes}:{sec:02d}"
-            if c == selected:
-                label = "✅ " + label
-            builder.row(InlineKeyboardButton(text=label, callback_data=f"pk:{idx}:{c}"))
+        if total > 1:
+            nums = []
+            for c in range(total):
+                label = f"· {c + 1} ·" if c == current else str(c + 1)
+                if c == selected:
+                    label += "✅"
+                nums.append(InlineKeyboardButton(text=label, callback_data=f"nv:{idx}:{c}"))
+            builder.row(*nums)
+        builder.row(InlineKeyboardButton(
+            text="✅ Выбрать этот трек" if total == 1 else f"✅ Выбрать вариант {current + 1}",
+            callback_data=f"pk:{idx}:{current}",
+        ))
+        builder.row(InlineKeyboardButton(text="✏️ Искать иначе", callback_data=f"rq:{idx}"))
+        if single:
+            builder.row(InlineKeyboardButton(text="❌ Отмена", callback_data="cancel"))
+        else:
+            builder.row(
+                InlineKeyboardButton(text="🚫 Убрать из списка", callback_data=f"rm:{idx}"),
+                InlineKeyboardButton(text="⬅️ К списку", callback_data="bk"),
+            )
+        return builder.as_markup()
+
+    def not_found(self, idx: int, single: bool) -> InlineKeyboardMarkup:
+        builder = InlineKeyboardBuilder()
         builder.row(InlineKeyboardButton(text="✏️ Искать иначе", callback_data=f"rq:{idx}"))
         if single:
             builder.row(InlineKeyboardButton(text="❌ Отмена", callback_data="cancel"))
