@@ -17,6 +17,7 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 
 # Исходный код (все модули бота)
 COPY *.py ./
+COPY assets ./assets
 
 # Папка для базы — на Bothost /app/data сохраняется между обновлениями
 RUN mkdir -p /app/data && chmod 777 /app/data

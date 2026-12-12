@@ -8,6 +8,7 @@ import html
 import io
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, Optional
 
@@ -17,7 +18,8 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
-    BotCommand, BufferedInputFile, CallbackQuery, Message, TelegramObject,
+    BotCommand, BufferedInputFile, CallbackQuery, FSInputFile, InputMediaPhoto, Message,
+    TelegramObject,
 )
 
 from builder import (
@@ -89,6 +91,14 @@ def song_line(i: int, song: dict) -> str:
 
 async def safe_edit(message: Message, text: str, reply_markup=None) -> Message:
     """edit_text, а если сообщение нельзя изменить — отправить новое."""
+    if message.photo:
+        # Карточку с обложкой нельзя превратить в текст — заменяем сообщение
+        try:
+            await message.delete()
+        except TelegramBadRequest:
+            pass
+        return await message.answer(text, reply_markup=reply_markup, parse_mode="HTML",
+                                    disable_web_page_preview=True)
     try:
         result = await message.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
         return result if isinstance(result, Message) else message
@@ -96,6 +106,38 @@ async def safe_edit(message: Message, text: str, reply_markup=None) -> Message:
         if "not modified" in str(e):
             return message
         return await message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
+
+
+NO_COVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "no_cover.png")
+ALBUM_TYPE = {"album": "Альбом", "single": "Сингл", "compilation": "Сборник"}
+CAPTION_LIMIT = 1024
+
+
+def track_caption(t: Track, header: str = "", variants: Optional[list[dict]] = None,
+                  current: int = -1) -> str:
+    """Подпись карточки трека: название, исполнитель, альбом, год, длительность, ссылка."""
+    lines = [header, ""] if header else []
+    lines.append(f"🎵 <b>{esc(t.name)}</b>")
+    lines.append(f"👤 {esc(t.artists)}")
+    album = f"💿 {ALBUM_TYPE.get(t.album_type, 'Альбом')}: {esc(short(t.album, 60))}"
+    if t.year:
+        album += f" ({t.year})"
+    lines.append(album)
+    lines.append(f"⏱ {t.duration}" + (" · 🅴 explicit" if t.explicit else ""))
+    lines.append(f'🔗 <a href="{html.escape(t.url)}">Открыть в Spotify</a>')
+    base = "\n".join(lines)
+
+    if not variants or len(variants) < 2:
+        return base
+    rows = ["", "<b>Все варианты:</b>"]
+    for c, v in enumerate(variants):
+        year = (v.get("release_date") or "")[:4]
+        info = f"{format_duration(v['duration_ms'])}" + (f" · {year}" if year else "")
+        label = esc(short(f"{v['artists']} — {v['name']}", 42))
+        rows.append(f"👉 <b>{c + 1}. {label}</b> · {info}" if c == current else f"{c + 1}. {label} · {info}")
+    full = base + "\n".join(rows)
+    # Лимит подписи считается по видимому тексту; HTML-теги его не занимают
+    return full if len(re.sub(r"<[^>]+>", "", full)) <= CAPTION_LIMIT else base
 
 
 def resolve_item(line: ParsedLine, tracks: list[Track], link: bool) -> dict:
@@ -408,12 +450,9 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             return
 
         await state.set_state(UserStates.reviewing)
-        await state.set_data({"mode": "single", "items": [item]})
-        await message.answer(
-            f"🔍 «{esc(item['q'])}» — выбери трек:",
-            reply_markup=kb.candidates(0, item["cands"], single=True),
-            parse_mode="HTML",
-        )
+        data = {"mode": "single", "items": [item]}
+        await state.set_data(data)
+        await send_card(message, data, 0, 0, edit=False)
 
     async def resolve_many(progress: Message, lines: list[ParsedLine], extra: list[dict] = None) -> tuple[list[dict], str]:
         """Ищет каждую строку, обновляя сообщение-прогресс. extra — доп. поля для пунктов."""
@@ -473,7 +512,8 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             title = esc(short(f"{t['artists']} — {t['name']}", 70))
             dur = format_duration(t["duration_ms"])
             mark = {"ok": "✅", "warn": "⚠️", "dup": "🔁"}[st]
-            lines.append(f"{i}. {mark} {title} · {dur}")
+            year = (t.get("release_date") or "")[:4]
+            lines.append(f"{i}. {mark} {title} · {dur}" + (f" · {year}" if year else ""))
             if st == "warn":
                 lines.append(f"      ↳ запрос: «{esc(short(it['q'], 50))}»")
 
@@ -539,12 +579,18 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         await db.add_songs(user_id, to_add)
         await state.clear()
 
-        if mode == "single" and len(saved) == 1:
-            header = f"✅ Добавлено: {esc(saved[0].title)} · {saved[0].duration}"
-        elif mode == "single" and dups:
-            header = "🔁 Этот трек уже есть в твоём плейлисте."
-        elif mode == "single" and no_room:
-            header = "❌ Плейлист уже заполнен."
+        if mode == "single" and (saved or dups or no_room):
+            it = items[0]
+            t = saved[0] if saved else Track.from_dict(it["cands"][it["sel"]])
+            if saved:
+                card_head, header = "✅ <b>Добавлено в твой плейлист</b>", f"✅ Добавлено: {esc(t.title)}"
+            elif dups:
+                card_head = header = "🔁 <b>Этот трек уже есть в твоём плейлисте</b>"
+            else:
+                card_head = header = "❌ <b>Плейлист уже заполнен</b>"
+            await show_final_card(message, t, card_head, edit=edit)
+            await send_menu(message, user_id, header)
+            return
         else:
             header = f"✅ Сохранено: {len(saved)}"
             if dups:
@@ -586,24 +632,87 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         else:
             await show_summary(call.message, state, call.from_user.id, edit=True)
 
-    async def show_item(message: Message, data: dict, i: int, edit: bool):
+    async def send_photo_or_text(message: Message, photo: str, caption: str, markup) -> Message:
+        try:
+            return await message.answer_photo(
+                FSInputFile(NO_COVER) if photo == NO_COVER else photo,
+                caption=caption, parse_mode="HTML", reply_markup=markup,
+            )
+        except TelegramBadRequest as e:
+            # Telegram не смог скачать обложку — показываем карточку текстом
+            logger.warning("Обложка не отправилась (%s), карточка без фото", e)
+            return await message.answer(caption, parse_mode="HTML", reply_markup=markup,
+                                        disable_web_page_preview=True)
+
+    async def send_card(message: Message, data: dict, i: int, current: int, edit: bool) -> Message:
+        """Карточка варианта трека с обложкой. edit — заменить сообщение бота."""
         item = data["items"][i]
         single = data.get("mode") == "single"
-        if item["cands"]:
-            text = (
-                f"✏️ <b>Пункт {i + 1}</b>: «{esc(item['q'])}»\n\nВыбери правильный трек "
-                f"или нажми «Искать иначе»:"
-            )
-        else:
-            text = (
-                f"✏️ <b>Пункт {i + 1}</b>: «{esc(item['q'])}»\n\n🤷 Ничего не найдено. "
-                f"Нажми «Искать иначе» и напиши запрос по-другому или пришли ссылку."
-            )
-        markup = kb.candidates(i, item["cands"], single=single, selected=item["sel"])
+        header = (f"🔍 Запрос: «{esc(short(item['q'], 80))}»" if single
+                  else f"✏️ <b>Пункт {i + 1}</b>: «{esc(short(item['q'], 80))}»")
+
+        if not item["cands"]:
+            text = (header + "\n\n🤷 Ничего не найдено. Нажми «Искать иначе» и напиши "
+                    "запрос по-другому или пришли ссылку на трек.")
+            markup = kb.not_found(i, single)
+            return await safe_edit(message, text, markup) if edit else \
+                await message.answer(text, reply_markup=markup, parse_mode="HTML")
+
+        current = max(0, min(current, len(item["cands"]) - 1))
+        t = Track.from_dict(item["cands"][current])
+        caption = track_caption(t, header, item["cands"], current)
+        markup = kb.track_card(i, len(item["cands"]), current, single,
+                               selected=-1 if single else item["sel"])
+        photo = t.image or NO_COVER
+
+        if edit and message.photo:
+            media = FSInputFile(NO_COVER) if photo == NO_COVER else photo
+            try:
+                await message.edit_media(
+                    InputMediaPhoto(media=media, caption=caption, parse_mode="HTML"),
+                    reply_markup=markup,
+                )
+                return message
+            except TelegramBadRequest as e:
+                if "not modified" in str(e):
+                    return message
+                logger.warning("Не удалось сменить карточку (%s), отправляю заново", e)
         if edit:
-            await safe_edit(message, text, markup)
-        else:
-            await message.answer(text, reply_markup=markup, parse_mode="HTML")
+            try:
+                await message.delete()
+            except TelegramBadRequest:
+                pass
+        return await send_photo_or_text(message, photo, caption, markup)
+
+    async def show_final_card(message: Message, t: Track, header: str, edit: bool):
+        """Итоговая карточка (без кнопок) — остаётся в чате как запись о добавлении."""
+        caption = track_caption(t, header)
+        if edit and message.photo:
+            try:
+                await message.edit_caption(caption=caption, parse_mode="HTML", reply_markup=None)
+                return
+            except TelegramBadRequest as e:
+                if "not modified" in str(e):
+                    return
+        elif edit:
+            await safe_edit(message, caption, None)
+            return
+        await send_photo_or_text(message, t.image or NO_COVER, caption, None)
+
+    @dp.callback_query(F.data.startswith("nv:"))
+    async def cb_navigate(call: CallbackQuery, state: FSMContext):
+        data = await load_items(call, state)
+        if data is None:
+            return
+        try:
+            _, i, c = call.data.split(":")
+            i, c = int(i), int(c)
+            data["items"][i]["cands"][c]
+        except (ValueError, IndexError, KeyError):
+            await call.answer("⌛ Устаревшая кнопка", show_alert=True)
+            return
+        await call.answer()
+        await send_card(call.message, data, i, c, edit=True)
 
     @dp.callback_query(F.data.startswith("fx:"))
     async def cb_fix(call: CallbackQuery, state: FSMContext):
@@ -617,8 +726,8 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             await call.answer("⌛ Устаревшая кнопка", show_alert=True)
             return
         await state.set_state(UserStates.reviewing)
-        await show_item(call.message, data, i, edit=True)
         await call.answer()
+        await send_card(call.message, data, i, max(data["items"][i]["sel"], 0), edit=True)
 
     @dp.callback_query(F.data.startswith("rq:"))
     async def cb_requery(call: CallbackQuery, state: FSMContext):
@@ -677,7 +786,7 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
                 await state.update_data(items=items)
                 await show_summary(message, state, message.from_user.id, edit=False)
             return
-        await show_item(message, {**data, "items": items}, i, edit=False)
+        await send_card(message, {**data, "items": items}, i, 0, edit=False)
 
     @dp.message(UserStates.waiting_requery, NOT_COMMAND)
     async def process_requery_non_text(message: Message):
