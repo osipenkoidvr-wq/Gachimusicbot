@@ -1049,25 +1049,7 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             logger.exception("Сборка плейлиста")
             await safe_edit(msg, f"❌ Не удалось собрать плейлист:\n{esc(e)}", kb.admin_back())
             return
-        await safe_edit(msg, build_report(rep), kb.admin_after_build())
-
-    @dp.callback_query(F.data == "adm_broadcast")
-    async def adm_broadcast(call: CallbackQuery):
-        if not await admin_only(call):
-            return
-        url = await db.get_setting("playlist_url")
-        if not url:
-            await call.answer("Сначала соберите плейлист.", show_alert=True)
-            return
-        await call.answer("📨 Рассылаю…")
-        stats = await db.get_global_stats()
-        sent, failed = await broadcast(
-            call.bot, await db.get_all_user_ids(),
-            "🎧 <b>Плейлист турнира готов!</b>\n\n"
-            f"🎵 {stats['linked']} песен · ⏱ {format_duration(stats['duration_ms'], long=True)}\n"
-            f"🔗 {esc(url)}",
-        )
-        await call.message.answer(f"📨 Разослано: {sent}, не доставлено: {failed}")
+        await safe_edit(msg, build_report(rep), kb.admin_back())
 
     # ── Дедлайн ──
     @dp.callback_query(F.data == "adm_deadline")
@@ -1083,7 +1065,7 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             f"📅 <b>Дедлайн приёма песен</b>\n\nСейчас: {current}\n\n"
             f"Пришлите дату и время ({esc(tz_name)}), например: <code>25.12.2026 19:00</code>\n\n"
             "• За сутки до дедлайна бот напомнит тем, кто не добрал лимит.\n"
-            "• В момент дедлайна закроет приём, соберёт плейлист в Spotify и разошлёт ссылку всем.",
+            "• В момент дедлайна закроет приём, соберёт плейлист в Spotify и пришлёт ссылку админам.",
             kb.admin_deadline(bool(deadline)),
         )
         await call.answer()

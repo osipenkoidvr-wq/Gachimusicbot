@@ -150,8 +150,3 @@ class Keyboards:
         builder.row(InlineKeyboardButton(text="⬅️ Назад в панель", callback_data="admin_back"))
         return builder.as_markup()
 
-    def admin_after_build(self) -> InlineKeyboardMarkup:
-        builder = InlineKeyboardBuilder()
-        builder.row(InlineKeyboardButton(text="📨 Разослать ссылку всем", callback_data="adm_broadcast"))
-        builder.row(InlineKeyboardButton(text="⬅️ Назад в панель", callback_data="admin_back"))
-        return builder.as_markup()

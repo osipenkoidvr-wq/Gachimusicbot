@@ -247,15 +247,8 @@ async def check_deadline(bot: Bot, db: Database, spotify: Optional[SpotifyClient
                 "Соберите вручную: /admin → 🎧 Собрать плейлист",
             )
             return
+        # Ссылку получает только админ — делится плейлистом сам
         await notify_admins(bot, "🏁 Дедлайн наступил, приём закрыт.\n\n" + build_report(rep))
-        user_ids = await db.get_all_user_ids()
-        sent, failed = await broadcast(
-            bot, user_ids,
-            "🏁 <b>Приём песен закрыт — плейлист турнира готов!</b>\n\n"
-            f"🎵 {rep['count']} песен · ⏱ {format_duration(rep['duration_ms'], long=True)}\n"
-            f"🔗 {html.escape(rep['url'] or '')}\n\nУдачи за столом 🂡",
-        )
-        logger.info("📨 Ссылка разослана: %s, ошибок: %s", sent, failed)
 
 
 async def deadline_loop(bot: Bot, db: Database, spotify: Optional[SpotifyClient], menu_markup,
