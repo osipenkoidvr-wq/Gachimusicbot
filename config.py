@@ -62,6 +62,8 @@ class Config:
     DB_PATH: str = os.getenv("DATABASE_PATH") or os.path.join(BASE_DIR, "data", "playlist.db")
     # Сколько песен можно прислать одним сообщением-списком
     BULK_MAX: int = int(os.getenv("BULK_MAX", "30"))
+    # Интерактивные списки на Rich Messages (Bot API 10.1+). 0 — старый вид.
+    RICH_UI: bool = _flag("RICH_UI", True)
 
     if not BOT_TOKEN:
         raise ValueError("❌ BOT_TOKEN не задан в .env!")

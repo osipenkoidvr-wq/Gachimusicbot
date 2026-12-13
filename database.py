@@ -16,15 +16,23 @@ SONG_EXTRA_COLUMNS = {
     "track_name": "TEXT",
     "duration_ms": "INTEGER",
     "spotify_url": "TEXT",
+    "album": "TEXT",
+    "image": "TEXT",
+    "release_date": "TEXT",
+    "album_type": "TEXT",
 }
 
-SONG_FIELDS = "id, user_id, title, added_at, spotify_uri, artists, track_name, duration_ms, spotify_url"
+SONG_FIELDS = (
+    "id, user_id, title, added_at, spotify_uri, artists, track_name, duration_ms, spotify_url, "
+    "album, image, release_date, album_type"
+)
 
 
 def _track_values(track) -> tuple:
     if track is None:
-        return (None, None, None, None, None)
-    return (track.uri, track.artists, track.name, track.duration_ms, track.url)
+        return (None,) * 9
+    return (track.uri, track.artists, track.name, track.duration_ms, track.url,
+            track.album, track.image or None, track.release_date or None, track.album_type or None)
 
 
 class Database:
@@ -178,10 +186,20 @@ class Database:
         async with self.connect() as db:
             await db.executemany(
                 "INSERT INTO songs (user_id, title, spotify_uri, artists, track_name, "
-                "duration_ms, spotify_url) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "duration_ms, spotify_url, album, image, release_date, album_type) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
             await db.commit()
+
+    async def get_song(self, song_id: int, user_id: int) -> Optional[dict]:
+        async with self.connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                f"SELECT {SONG_FIELDS} FROM songs WHERE id = ? AND user_id = ?", (song_id, user_id)
+            ) as cur:
+                row = await cur.fetchone()
+                return dict(row) if row else None
 
     async def delete_song(self, song_id: int, user_id: int):
         """Удаляет конкретную песню (с проверкой принадлежности)."""
