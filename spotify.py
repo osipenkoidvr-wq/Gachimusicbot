@@ -308,6 +308,16 @@ class SpotifyClient:
             json={"name": name, "description": description},
         )
 
+    async def save_to_library(self, uris: list[str]) -> None:
+        """
+        Добавляет объекты в медиатеку пользователя (PUT /me/library, до 40 URI).
+        Нужно для плейлистов: созданные через API не всегда попадают в медиатеку сами.
+        """
+        for i in range(0, len(uris), 40):
+            await self._request(
+                "PUT", "/me/library", user=True, params={"uris": ",".join(uris[i:i + 40])}
+            )
+
     async def replace_playlist_items(self, playlist_id: str, uris: list[str]) -> None:
         """Полностью заменяет содержимое плейлиста (дубли сохраняются)."""
         first, rest = uris[:ITEMS_CHUNK], uris[ITEMS_CHUNK:]

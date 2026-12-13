@@ -95,6 +95,15 @@ async def build_playlist(db: Database, spotify: Optional[SpotifyClient]) -> dict
     await spotify.replace_playlist_items(playlist_id, uris)
     await db.set_setting("playlist_built_at", datetime.now(timezone.utc).isoformat())
 
+    # Плейлист, созданный через API, может не появиться в медиатеке сам — добавляем явно.
+    # Повторное добавление безопасно, поэтому делаем это при каждой сборке.
+    in_library = True
+    try:
+        await spotify.save_to_library([f"spotify:playlist:{playlist_id}"])
+    except Exception as e:  # noqa: BLE001
+        in_library = False
+        logger.warning("Не удалось добавить плейлист в медиатеку: %s", e)
+
     return {
         "url": playlist_url,
         "count": len(uris),
@@ -103,6 +112,7 @@ async def build_playlist(db: Database, spotify: Optional[SpotifyClient]) -> dict
         "legacy": stats["legacy"],
         "created": created,
         "mode": mode,
+        "in_library": in_library,
     }
 
 
@@ -117,6 +127,11 @@ def build_report(rep: dict) -> str:
     if rep["legacy"]:
         lines.append(
             f"📝 Не вошли {rep['legacy']} старых песен, добавленных текстом."
+        )
+    if not rep.get("in_library", True):
+        lines.append(
+            "⚠️ Не получилось добавить плейлист в медиатеку автоматически — "
+            "откройте ссылку в Spotify и нажмите «＋»."
         )
     lines += ["", f"🔗 {html.escape(rep['url'] or '')}"]
     return "\n".join(lines)
