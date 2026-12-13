@@ -30,6 +30,7 @@ from config import Config
 from database import Database
 from keyboards import Keyboards
 from matching import CONFIDENT, ParsedLine, parse_input, pick_best
+from rich_ui import PLAYLIST_RICH_MAX, playlist_message, review_message
 from spotify import (
     SpotifyClient, SpotifyError, SpotifyRateLimited, Track, format_duration,
 )
@@ -90,8 +91,8 @@ def song_line(i: int, song: dict) -> str:
 
 async def safe_edit(message: Message, text: str, reply_markup=None) -> Message:
     """edit_text, а если сообщение нельзя изменить — отправить новое."""
-    if message.photo:
-        # Карточку с обложкой нельзя превратить в текст — заменяем сообщение
+    if message.photo or getattr(message, "rich_message", None) is not None:
+        # Карточку с обложкой и rich-список нельзя превратить в текст — заменяем сообщение
         try:
             await message.delete()
         except TelegramBadRequest:
@@ -139,6 +140,27 @@ def track_caption(t: Track, header: str = "", variants: Optional[list[dict]] = N
     full = base + "\n".join(rows)
     # Лимит подписи считается по видимому тексту; HTML-теги его не занимают
     return full if len(re.sub(r"<[^>]+>", "", full)) <= CAPTION_LIMIT else base
+
+
+async def send_rich(message: Message, rich_message, edit: bool) -> Message:
+    """Отправляет rich-сообщение или правит существующее на месте."""
+    if edit and getattr(message, "rich_message", None) is not None:
+        try:
+            result = await message.bot.edit_message_text(
+                chat_id=message.chat.id, message_id=message.message_id, rich_message=rich_message,
+            )
+            return result if isinstance(result, Message) else message
+        except TelegramBadRequest as e:
+            if "not modified" in str(e):
+                return message
+            raise
+    sent = await message.bot.send_rich_message(chat_id=message.chat.id, rich_message=rich_message)
+    if edit:
+        try:
+            await message.delete()
+        except TelegramBadRequest:
+            pass
+    return sent
 
 
 def resolve_item(line: ParsedLine, tracks: list[Track], link: bool) -> dict:
@@ -303,18 +325,53 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         )
         await message.answer(text, parse_mode="HTML")
 
+    async def show_playlist(message: Message, user_id: int, edit: bool,
+                            focus_id: Optional[int] = None) -> None:
+        """Мой плейлист: интерактивный rich-список, а если не вышло — обычный текст."""
+        songs = await db.get_songs(user_id)
+        if Config.RICH_UI and len(songs) <= PLAYLIST_RICH_MAX:
+            try:
+                rm = playlist_message(songs, await db.get_limit(), await status_line(),
+                                      await db.is_adding_closed(), focus_id)
+                await send_rich(message, rm, edit)
+                return
+            except (TelegramBadRequest, ValueError) as e:
+                logger.warning("Rich-плейлист не отправился (%s) — показываю обычный", e)
+        text = await get_playlist_text(user_id)
+        if edit:
+            await safe_edit(message, text, kb.playlist_actions())
+        else:
+            await message.answer(text, reply_markup=kb.playlist_actions(), parse_mode="HTML")
+
     @dp.message(Command("playlist"))
     async def cmd_playlist(message: Message, state: FSMContext):
         await state.clear()
-        text = await get_playlist_text(message.from_user.id)
-        await message.answer(text, reply_markup=kb.playlist_actions(), parse_mode="HTML")
+        await show_playlist(message, message.from_user.id, edit=False)
 
     @dp.callback_query(F.data == "view_playlist")
     async def cb_view_playlist(call: CallbackQuery, state: FSMContext):
         await state.clear()
-        text = await get_playlist_text(call.from_user.id)
-        await safe_edit(call.message, text, kb.playlist_actions())
         await call.answer()
+        await show_playlist(call.message, call.from_user.id, edit=True)
+
+    @dp.callback_query(F.data.startswith("del:"))
+    async def cb_delete_from_playlist(call: CallbackQuery, state: FSMContext):
+        """Удаление кнопкой из rich-плейлиста."""
+        if await closed_guard_call(call):
+            return
+        try:
+            song_id = int(call.data.split(":")[1])
+        except (ValueError, IndexError):
+            await call.answer("⌛ Устаревшая кнопка", show_alert=True)
+            return
+        song = await db.get_song(song_id, call.from_user.id)
+        if song is None:
+            await call.answer("Эта песня уже удалена")
+        else:
+            await db.delete_song(song_id, call.from_user.id)
+            await call.answer(f"🗑 Удалено: {short(song['title'], 150)}")
+        await state.clear()
+        await show_playlist(call.message, call.from_user.id, edit=True)
 
     # ───────────── добавление ─────────────
 
@@ -504,6 +561,26 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         existing = {s["spotify_uri"] for s in songs if s.get("spotify_uri")}
         statuses = item_statuses(items, existing)
 
+        if Config.RICH_UI:
+            savable = sum(1 for st in statuses if st in ("ok", "warn"))
+            remaining = (await db.get_limit() - len(songs)) if mode == "add" else None
+            save_count = min(savable, max(remaining, 0)) if remaining is not None else savable
+            try:
+                rm = review_message(items, statuses, save_count, remaining,
+                                    data.get("note") or "", data.get("focus"))
+                sent = await send_rich(message, rm, edit)
+                # Старая сводка (если была другим сообщением) больше не нужна
+                old_id = data.get("summary_msg_id")
+                if old_id and old_id not in (sent.message_id, message.message_id):
+                    try:
+                        await message.bot.delete_message(message.chat.id, old_id)
+                    except TelegramBadRequest:
+                        pass
+                await state.update_data(summary_msg_id=sent.message_id)
+                return
+            except (TelegramBadRequest, ValueError) as e:
+                logger.warning("Rich-список не отправился (%s) — показываю обычный", e)
+
         lines = []
         for i, (it, st) in enumerate(zip(items, statuses), 1):
             if st == "none":
@@ -638,7 +715,7 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             return
         item["sel"], item["confirmed"] = c, True
         await state.set_state(UserStates.reviewing)
-        await state.update_data(items=data["items"])
+        await state.update_data(items=data["items"], focus=i)
         await call.answer()
         if data.get("mode") == "single":
             await save_items(call.message, state, call.from_user.id, data["items"], "single", edit=True)
@@ -755,12 +832,16 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             return
         await state.set_state(UserStates.waiting_requery)
         await state.update_data(rq_idx=i)
-        await safe_edit(
-            call.message,
+        prompt = (
             f"✏️ Как искать «{esc(item['q'])}»?\n\n"
-            "Напиши иначе — например <i>Исполнитель - Название</i> — или пришли ссылку на трек Spotify.",
-            kb.requery(single=data.get("mode") == "single"),
+            "Напиши иначе — например <i>Исполнитель - Название</i> — или пришли ссылку на трек Spotify."
         )
+        markup = kb.requery(single=data.get("mode") == "single")
+        if getattr(call.message, "rich_message", None) is not None:
+            # Rich-список остаётся на месте и обновится после нового поиска
+            await call.message.answer(prompt, reply_markup=markup, parse_mode="HTML")
+        else:
+            await safe_edit(call.message, prompt, markup)
         await call.answer()
 
     @dp.message(UserStates.waiting_requery, F.text, NOT_COMMAND)
@@ -796,8 +877,13 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             if data.get("mode") == "single":
                 await save_items(message, state, message.from_user.id, items, "single")
             else:
-                await state.update_data(items=items)
+                await state.update_data(items=items, focus=i)
                 await show_summary(message, state, message.from_user.id, edit=False)
+            return
+        if data.get("mode") != "single" and data.get("summary_msg_id"):
+            # Rich-список: новый список с раскрытым пунктом, старый удаляется
+            await state.update_data(focus=i)
+            await show_summary(message, state, message.from_user.id, edit=False)
             return
         await send_card(message, {**data, "items": items}, i, 0, edit=False)
 
@@ -829,7 +915,7 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             await send_menu(call.message, call.from_user.id, "📭 Список пуст — ничего не сохранено.", edit=True)
             return
         await state.set_state(UserStates.reviewing)
-        await state.update_data(items=data["items"])
+        await state.update_data(items=data["items"], focus=None)
         await show_summary(call.message, state, call.from_user.id, edit=True)
 
     @dp.callback_query(F.data == "bk")
@@ -859,6 +945,12 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         songs = await db.get_songs(call.from_user.id)
         if not songs:
             await call.answer("❌ Плейлист уже пуст!", show_alert=True)
+            return
+        if Config.RICH_UI and len(songs) <= PLAYLIST_RICH_MAX:
+            # В rich-плейлисте у каждой песни своя кнопка «Удалить»
+            await state.clear()
+            await call.answer("Раскрой песню и нажми «🗑 Удалить»")
+            await show_playlist(call.message, call.from_user.id, edit=True)
             return
 
         songs_list = "\n".join(song_line(i, s) for i, s in enumerate(songs, 1))
