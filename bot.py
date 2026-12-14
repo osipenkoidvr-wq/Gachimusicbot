@@ -1319,6 +1319,42 @@ async def create_spotify(db: Database) -> Optional[SpotifyClient]:
     return client
 
 
+async def backfill_covers(db: Database, spotify: Optional[SpotifyClient]) -> None:
+    """Догружает обложки и альбомы для песен, сохранённых старой версией бота."""
+    if spotify is None:
+        return
+    rows = await db.get_songs_without_cover()
+    if not rows:
+        return
+    logger.info("🖼 Догружаю обложки для %s песен…", len(rows))
+    cache: dict[str, Optional[Track]] = {}
+    done = missing = 0
+    for row in rows:
+        track_id = row["spotify_uri"].rsplit(":", 1)[-1]
+        try:
+            if track_id not in cache:
+                cache[track_id] = await spotify.get_track(track_id)
+                await asyncio.sleep(0.2)
+        except SpotifyRateLimited as e:
+            logger.warning("🖼 Spotify ограничил запросы — продолжу при следующем запуске (%s)", e)
+            break
+        except SpotifyError as e:
+            logger.warning("🖼 Не удалось получить трек %s: %s", track_id, e)
+            continue
+        track = cache[track_id]
+        if track is None:
+            missing += 1
+            # Помечаем, чтобы не спрашивать снова при каждом запуске
+            await db.update_song_meta(row["id"], Track(
+                id=track_id, uri=row["spotify_uri"], name="", artists="", album="",
+                duration_ms=0, url="",
+            ))
+            continue
+        await db.update_song_meta(row["id"], track)
+        done += 1
+    logger.info("🖼 Обложки: обновлено %s, не найдено в Spotify %s", done, missing)
+
+
 async def main():
     db = Database(Config.DB_PATH)
     os.makedirs(os.path.dirname(Config.DB_PATH) or ".", exist_ok=True)
@@ -1344,12 +1380,14 @@ async def main():
 
     kb = Keyboards()
     watcher = asyncio.create_task(deadline_loop(bot, db, spotify, kb.main_menu))
+    backfill = asyncio.create_task(backfill_covers(db, spotify))
 
     logger.info("🎵 Music Playlist Bot запускается...")
     try:
         await dp.start_polling(bot, skip_updates=True)
     finally:
         watcher.cancel()
+        backfill.cancel()
         if spotify:
             await spotify.close()
         await bot.session.close()
