@@ -192,6 +192,26 @@ class Database:
             )
             await db.commit()
 
+    async def get_songs_without_cover(self) -> list[dict]:
+        """Песни из Spotify, добавленные до того, как бот начал хранить обложку и альбом."""
+        async with self.connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT id, spotify_uri FROM songs WHERE spotify_uri IS NOT NULL "
+                "AND (image IS NULL OR album IS NULL) ORDER BY id"
+            ) as cur:
+                return [dict(r) for r in await cur.fetchall()]
+
+    async def update_song_meta(self, song_id: int, track) -> None:
+        """Дописывает обложку, альбом, год и тип релиза (название и URI не трогает)."""
+        async with self.connect() as db:
+            await db.execute(
+                "UPDATE songs SET album = ?, image = ?, release_date = ?, album_type = ? WHERE id = ?",
+                (track.album or "", track.image or "", track.release_date or None,
+                 track.album_type or None, song_id),
+            )
+            await db.commit()
+
     async def get_song(self, song_id: int, user_id: int) -> Optional[dict]:
         async with self.connect() as db:
             db.row_factory = aiosqlite.Row
