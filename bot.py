@@ -18,8 +18,8 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
-    BotCommand, BufferedInputFile, CallbackQuery, FSInputFile, InputMediaPhoto, Message,
-    TelegramObject,
+    BotCommand, BufferedInputFile, CallbackQuery, FSInputFile, InputMediaPhoto, MenuButtonWebApp,
+    Message, TelegramObject, WebAppInfo,
 )
 
 from builder import (
@@ -29,12 +29,13 @@ from builder import (
 from config import Config
 from database import Database
 from keyboards import Keyboards
-from matching import CONFIDENT, ParsedLine, parse_input, pick_best
+from matching import CONFIDENT, ParsedLine, item_statuses, parse_input, pick_best, resolve_item
 from rich_ui import PLAYLIST_RICH_MAX, playlist_message, review_message
 from spotify import (
     SpotifyClient, SpotifyError, SpotifyRateLimited, Track, format_duration,
 )
 from storage import SQLiteStorage
+from webapp import start_webapp
 
 # Логирование
 logging.basicConfig(
@@ -161,42 +162,6 @@ async def send_rich(message: Message, rich_message, edit: bool) -> Message:
         except TelegramBadRequest:
             pass
     return sent
-
-
-def resolve_item(line: ParsedLine, tracks: list[Track], link: bool) -> dict:
-    """Пункт черновика: варианты (лучший первым) и выбранный вариант."""
-    if link:
-        return {
-            "q": tracks[0].title if tracks else line.raw,
-            "query": line.query, "link": True,
-            "cands": [t.to_dict() for t in tracks],
-            "sel": 0 if tracks else -1, "score": 1.0,
-        }
-    best, score = pick_best(line.query, tracks)
-    if best > 0:
-        tracks = [tracks[best]] + tracks[:best] + tracks[best + 1:]
-    return {
-        "q": line.raw, "query": line.query, "link": False,
-        "cands": [t.to_dict() for t in tracks],
-        "sel": 0 if tracks else -1, "score": score,
-    }
-
-
-def item_statuses(items: list[dict], existing_uris: set) -> list[str]:
-    seen = set(existing_uris)
-    result = []
-    for it in items:
-        if it["sel"] < 0:
-            result.append("none")
-            continue
-        uri = it["cands"][it["sel"]]["uri"]
-        if uri in seen:
-            result.append("dup")
-            continue
-        seen.add(uri)
-        weak = not it.get("link") and not it.get("confirmed") and it["score"] < CONFIDENT
-        result.append("warn" if weak else "ok")
-    return result
 
 
 # ─────────────────────────── MIDDLEWARE ──────────────────────────
@@ -1378,6 +1343,19 @@ async def main():
     except Exception:  # noqa: BLE001
         logger.warning("Не удалось установить список команд")
 
+    web_runner = None
+    if Config.WEBAPP_URL:
+        try:
+            web_runner = await start_webapp(db, spotify, Config.BOT_TOKEN, Config.WEBAPP_PORT)
+            await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(
+                text="🎧 Плейлист", web_app=WebAppInfo(url=Config.WEBAPP_URL + "/"),
+            ))
+            logger.info("🎧 Mini App: %s", Config.WEBAPP_URL)
+        except Exception:  # noqa: BLE001
+            logger.exception("❌ Mini App не запустился — бот работает без него")
+    else:
+        logger.info("ℹ️ WEBAPP_URL не задан — Mini App выключен")
+
     kb = Keyboards()
     watcher = asyncio.create_task(deadline_loop(bot, db, spotify, kb.main_menu))
     backfill = asyncio.create_task(backfill_covers(db, spotify))
@@ -1388,6 +1366,8 @@ async def main():
     finally:
         watcher.cancel()
         backfill.cancel()
+        if web_runner:
+            await web_runner.cleanup()
         if spotify:
             await spotify.close()
         await bot.session.close()

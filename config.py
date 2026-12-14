@@ -65,6 +65,12 @@ class Config:
     # Интерактивные списки на Rich Messages (Bot API 10.1+). 0 — старый вид.
     RICH_UI: bool = _flag("RICH_UI", True)
 
+    # ── Mini App «Мой плейлист» ──
+    # Публичный HTTPS-адрес бота (на Bothost: https://bot-…bothost.tech). Пусто — Mini App выключен.
+    WEBAPP_URL: str = os.getenv("WEBAPP_URL", "").strip().rstrip("/")
+    # Порт веб-сервера внутри контейнера (на Bothost — «Порт веб-приложения», по умолчанию 3000)
+    WEBAPP_PORT: int = int(os.getenv("WEBAPP_PORT") or os.getenv("PORT") or "3000")
+
     if not BOT_TOKEN:
         raise ValueError("❌ BOT_TOKEN не задан в .env!")
 
