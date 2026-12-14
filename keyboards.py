@@ -2,8 +2,16 @@
 # -*- coding: utf-8 -*-
 # Music Playlist Bot — keyboards.py
 
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+from config import Config
+
+
+def webapp_button() -> InlineKeyboardButton | None:
+    if not Config.WEBAPP_URL:
+        return None
+    return InlineKeyboardButton(text="🎧 Открыть плейлист", web_app=WebAppInfo(url=Config.WEBAPP_URL + "/"))
 
 
 def _short(text: str, limit: int = 58) -> str:
@@ -15,6 +23,8 @@ class Keyboards:
     def main_menu(self) -> InlineKeyboardMarkup:
         """Главное меню пользователя."""
         builder = InlineKeyboardBuilder()
+        if webapp_button():
+            builder.row(webapp_button())
         builder.row(
             InlineKeyboardButton(text="➕ Добавить песни", callback_data="add_song"),
             InlineKeyboardButton(text="📋 Мой плейлист", callback_data="view_playlist")
@@ -28,6 +38,8 @@ class Keyboards:
     def playlist_actions(self) -> InlineKeyboardMarkup:
         """Меню действий при просмотре плейлиста."""
         builder = InlineKeyboardBuilder()
+        if webapp_button():
+            builder.row(webapp_button())
         builder.row(
             InlineKeyboardButton(text="➕ Добавить", callback_data="add_song"),
             InlineKeyboardButton(text="🗑 Удалить", callback_data="delete_song")

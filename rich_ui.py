@@ -25,8 +25,10 @@ from aiogram.types import (
     RichTextBold,
     RichTextItalic,
     RichTextUrl,
+    WebAppInfo,
 )
 
+from config import Config
 from spotify import format_duration
 
 # Лимиты Telegram: 500 блоков (с вложенными) и 50 медиа на сообщение
@@ -247,8 +249,13 @@ def playlist_message(songs: list[dict], limit: int, status: str, closed: bool,
         blocks.append(InputRichBlockDetails(summary=summary, blocks=inner, is_open=(s["id"] == focus_id)))
 
     blocks.append(InputRichBlockDivider())
+    if Config.WEBAPP_URL:
+        blocks.append(_row(RichMessageButton(
+            text="🎧 Открыть плейлист — порядок, поиск, списки", style="primary",
+            web_app=WebAppInfo(url=Config.WEBAPP_URL + "/"),
+        )))
     blocks.append(_row(
-        _btn("➕ Добавить песни", "add_song", "primary"),
+        _btn("➕ Добавить песни", "add_song", None if Config.WEBAPP_URL else "primary"),
         _btn("🏠 Меню", "back_to_menu"),
     ))
     if not closed and songs:

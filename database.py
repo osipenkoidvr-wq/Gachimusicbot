@@ -20,6 +20,7 @@ SONG_EXTRA_COLUMNS = {
     "image": "TEXT",
     "release_date": "TEXT",
     "album_type": "TEXT",
+    "position": "INTEGER",   # порядок песен в плейлисте участника (Mini App)
 }
 
 SONG_FIELDS = (
@@ -83,6 +84,8 @@ class Database:
                     await db.execute(f"ALTER TABLE songs ADD COLUMN {col} {col_type}")
                     logger.info("🛠 Миграция: добавлена колонка songs.%s", col)
             await db.execute("CREATE INDEX IF NOT EXISTS idx_songs_user ON songs(user_id)")
+            # Песням без позиции — порядок добавления
+            await db.execute("UPDATE songs SET position = id WHERE position IS NULL")
             # Дефолтный лимит = 30
             await db.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES ('max_songs', '30')"
@@ -162,7 +165,7 @@ class Database:
         async with self.connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
-                f"SELECT {SONG_FIELDS} FROM songs WHERE user_id = ? ORDER BY added_at, id",
+                f"SELECT {SONG_FIELDS} FROM songs WHERE user_id = ? ORDER BY position, id",
                 (user_id,),
             ) as cursor:
                 return [dict(r) for r in await cursor.fetchall()]
@@ -178,19 +181,50 @@ class Database:
         """Добавляет песню (track — объект spotify.Track или None для текста)."""
         await self.add_songs(user_id, [(title, track)])
 
-    async def add_songs(self, user_id: int, items: Iterable[tuple]):
-        """Добавляет несколько песен одной транзакцией: [(title, track|None), ...]."""
-        rows = [(user_id, title, *_track_values(track)) for title, track in items]
-        if not rows:
+    async def add_songs(self, user_id: int, items: Iterable[tuple], position: Optional[int] = None):
+        """
+        Добавляет несколько песен одной транзакцией: [(title, track|None), ...].
+        position — вставить начиная с этого места (1 = первая), иначе в конец.
+        """
+        items = list(items)
+        if not items:
             return
         async with self.connect() as db:
+            async with db.execute(
+                "SELECT COALESCE(MAX(position), 0) FROM songs WHERE user_id = ?", (user_id,)
+            ) as cur:
+                last = (await cur.fetchone())[0]
+            if position is None or position > last:
+                start = last + 1
+            else:
+                start = max(1, position)
+                await db.execute(
+                    "UPDATE songs SET position = position + ? WHERE user_id = ? AND position >= ?",
+                    (len(items), user_id, start),
+                )
+            rows = [(user_id, title, *_track_values(track), start + k)
+                    for k, (title, track) in enumerate(items)]
             await db.executemany(
                 "INSERT INTO songs (user_id, title, spotify_uri, artists, track_name, "
-                "duration_ms, spotify_url, album, image, release_date, album_type) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "duration_ms, spotify_url, album, image, release_date, album_type, position) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
             await db.commit()
+
+    async def reorder_songs(self, user_id: int, song_ids: list[int]) -> bool:
+        """Новый порядок песен участника. Список должен содержать ровно все его песни."""
+        async with self.connect() as db:
+            async with db.execute("SELECT id FROM songs WHERE user_id = ?", (user_id,)) as cur:
+                own = {r[0] for r in await cur.fetchall()}
+            if len(song_ids) != len(own) or set(song_ids) != own:
+                return False
+            await db.executemany(
+                "UPDATE songs SET position = ? WHERE id = ? AND user_id = ?",
+                [(k + 1, sid, user_id) for k, sid in enumerate(song_ids)],
+            )
+            await db.commit()
+            return True
 
     async def get_songs_without_cover(self) -> list[dict]:
         """Песни из Spotify, добавленные до того, как бот начал хранить обложку и альбом."""
@@ -241,7 +275,7 @@ class Database:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 "SELECT id, user_id, spotify_uri, duration_ms FROM songs "
-                "WHERE spotify_uri IS NOT NULL ORDER BY user_id, added_at, id"
+                "WHERE spotify_uri IS NOT NULL ORDER BY user_id, position, id"
             ) as cur:
                 return [dict(r) for r in await cur.fetchall()]
 
@@ -258,7 +292,7 @@ class Database:
             for user in users:
                 uid = user["user_id"]
                 async with db.execute(
-                    f"SELECT {SONG_FIELDS} FROM songs WHERE user_id = ? ORDER BY added_at, id",
+                    f"SELECT {SONG_FIELDS} FROM songs WHERE user_id = ? ORDER BY position, id",
                     (uid,),
                 ) as scur:
                     songs = [dict(s) for s in await scur.fetchall()]

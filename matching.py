@@ -9,6 +9,8 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Optional
 
+from spotify import Track
+
 # Ссылки вида open.spotify.com/track/ID, open.spotify.com/intl-ru/track/ID, spotify:track:ID
 TRACK_LINK_RE = re.compile(
     r"(?:open\.spotify\.com/(?:intl-[a-zA-Z-]+/)?track/|spotify:track:)([A-Za-z0-9]{22})"
@@ -93,3 +95,41 @@ def pick_best(query: str, tracks: list) -> tuple[int, float]:
         if s > best_s + 1e-9:
             best_i, best_s = i, s
     return best_i, max(best_s, 0.0)
+
+
+# ───────────── пункты черновика (общие для бота и Mini App) ─────────────
+
+def resolve_item(line: ParsedLine, tracks: list[Track], link: bool) -> dict:
+    """Пункт черновика: варианты (лучший первым) и выбранный вариант."""
+    if link:
+        return {
+            "q": tracks[0].title if tracks else line.raw,
+            "query": line.query, "link": True,
+            "cands": [t.to_dict() for t in tracks],
+            "sel": 0 if tracks else -1, "score": 1.0,
+        }
+    best, score = pick_best(line.query, tracks)
+    if best > 0:
+        tracks = [tracks[best]] + tracks[:best] + tracks[best + 1:]
+    return {
+        "q": line.raw, "query": line.query, "link": False,
+        "cands": [t.to_dict() for t in tracks],
+        "sel": 0 if tracks else -1, "score": score,
+    }
+
+
+def item_statuses(items: list[dict], existing_uris: set) -> list[str]:
+    seen = set(existing_uris)
+    result = []
+    for it in items:
+        if it["sel"] < 0:
+            result.append("none")
+            continue
+        uri = it["cands"][it["sel"]]["uri"]
+        if uri in seen:
+            result.append("dup")
+            continue
+        seen.add(uri)
+        weak = not it.get("link") and not it.get("confirmed") and it["score"] < CONFIDENT
+        result.append("warn" if weak else "ok")
+    return result
