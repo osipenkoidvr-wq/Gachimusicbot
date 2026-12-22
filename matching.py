@@ -118,7 +118,25 @@ def resolve_item(line: ParsedLine, tracks: list[Track], link: bool) -> dict:
     }
 
 
-def item_statuses(items: list[dict], existing_uris: set) -> list[str]:
+def is_too_long(duration_ms, max_sec: int) -> bool:
+    """Длиннее лимита (0 — без лимита). Считаем целыми секундами — так же, как показываем."""
+    return bool(max_sec) and int(duration_ms or 0) // 1000 > max_sec
+
+
+def parse_max_duration(text: str) -> Optional[int]:
+    """«5:30» → 330, «5» → 300 (минуты), «0» → 0 (без лимита). Не разобрали — None."""
+    m = re.fullmatch(r"\s*(\d{1,3})(?:[:.](\d{2}))?\s*(?:мин\.?|м)?\s*", text or "")
+    if not m:
+        return None
+    minutes, seconds = int(m.group(1)), int(m.group(2) or 0)
+    total = minutes * 60 + seconds
+    if seconds > 59 or (total and not 30 <= total <= 3600):
+        return None
+    return total
+
+
+def item_statuses(items: list[dict], existing_uris: set, max_sec: int = 0) -> list[str]:
+    """ok / warn (проверить) / none (не найдено) / dup (уже есть) / long (длиннее лимита)."""
     seen = set(existing_uris)
     result = []
     for it in items:
@@ -128,6 +146,9 @@ def item_statuses(items: list[dict], existing_uris: set) -> list[str]:
         uri = it["cands"][it["sel"]]["uri"]
         if uri in seen:
             result.append("dup")
+            continue
+        if is_too_long(it["cands"][it["sel"]].get("duration_ms"), max_sec):
+            result.append("long")
             continue
         seen.add(uri)
         weak = not it.get("link") and not it.get("confirmed") and it["score"] < CONFIDENT

@@ -29,6 +29,7 @@ from aiogram.types import (
 )
 
 from config import Config
+from matching import is_too_long
 from spotify import format_duration
 
 # Лимиты Telegram: 500 блоков (с вложенными) и 50 медиа на сообщение
@@ -38,7 +39,7 @@ MAX_MEDIA = 48
 PLAYLIST_RICH_MAX = 60
 
 ALBUM_TYPE = {"album": "Альбом", "single": "Сингл", "compilation": "Сборник"}
-MARK = {"ok": "✅", "warn": "⚠️", "dup": "🔁", "none": "❌"}
+MARK = {"ok": "✅", "warn": "⚠️", "dup": "🔁", "none": "❌", "long": "⛔"}
 
 
 def _short(text: str, limit: int) -> str:
@@ -98,11 +99,13 @@ def count_blocks(blocks: list) -> int:
 
 def review_message(items: list[dict], statuses: list[str], save_count: int,
                    remaining: Optional[int], note: str = "",
-                   focus: Optional[int] = None) -> InputRichMessage:
+                   focus: Optional[int] = None, max_sec: int = 0) -> InputRichMessage:
     n_ok = statuses.count("ok")
     n_warn = statuses.count("warn")
     n_none = statuses.count("none")
     n_dup = statuses.count("dup")
+    n_long = statuses.count("long")
+    max_text = format_duration(max_sec * 1000)
 
     summary = [f"✅ найдено: {n_ok}"]
     if n_warn:
@@ -111,6 +114,8 @@ def review_message(items: list[dict], statuses: list[str], save_count: int,
         summary.append(f"❌ не найдено: {n_none}")
     if n_dup:
         summary.append(f"🔁 уже есть у тебя: {n_dup}")
+    if n_long:
+        summary.append(f"⛔ длиннее {max_text}: {n_long}")
 
     blocks: list = [
         InputRichBlockSectionHeading(text="📋 Проверь список", size=2),
@@ -151,6 +156,10 @@ def review_message(items: list[dict], statuses: list[str], save_count: int,
         elif st == "dup":
             inner.append(InputRichBlockParagraph(text="🔁 Этот трек уже есть в твоём плейлисте — не сохранится."))
 
+        elif st == "long":
+            inner.append(InputRichBlockParagraph(
+                text=f"⛔ Песня длиннее {max_text} — не сохранится. Выбери версию короче или другую песню."))
+
         others = [(c, o) for c, o in enumerate(it["cands"]) if c != it["sel"]]
         if others:
             inner.append(InputRichBlockParagraph(text=RichTextBold(text="Другие версии — нажми, чтобы выбрать:")))
@@ -160,6 +169,8 @@ def review_message(items: list[dict], statuses: list[str], save_count: int,
                 suffix = f" · {format_duration(int(o['duration_ms']))}"
                 if extra:
                     suffix += f" ({', '.join(extra)})"
+                if is_too_long(o["duration_ms"], max_sec):
+                    suffix += " ⛔"
                 label = _short(f"{o['artists']} — {o['name']}", 60 - len(suffix)) + suffix
                 inner.append(_row(_btn(label, f"pk:{i}:{c}")))
         inner.append(actions)
@@ -170,7 +181,7 @@ def review_message(items: list[dict], statuses: list[str], save_count: int,
                 RichTextBold(text=_short(f"{t['artists']} — {t['name']}", 70)),
                 f" · {format_duration(int(t['duration_ms']))}" + (f" · {_year(t)}" if _year(t) else ""),
             ],
-            is_open=(st in ("warn", "dup") or i == focus),
+            is_open=(st in ("warn", "dup", "long") or i == focus),
             blocks=inner,
         ))
 

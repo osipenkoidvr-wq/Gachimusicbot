@@ -131,7 +131,8 @@ class Keyboards:
 
     # ───────────── админка ─────────────
 
-    def admin_menu(self, closed: bool = False, order_mode: str = "roundrobin") -> InlineKeyboardMarkup:
+    def admin_menu(self, closed: bool = False, order_mode: str = "roundrobin",
+                   max_duration: str = "без лимита") -> InlineKeyboardMarkup:
         """Меню администратора."""
         builder = InlineKeyboardBuilder()
         builder.row(
@@ -142,6 +143,9 @@ class Keyboards:
             InlineKeyboardButton(text="📤 Экспорт CSV", callback_data="admin_export"),
             InlineKeyboardButton(text="⚙️ Изменить лимит", callback_data="admin_set_limit")
         )
+        builder.row(InlineKeyboardButton(
+            text=f"⏱ Макс. длина песни: {max_duration}", callback_data="adm_maxdur"
+        ))
         builder.row(
             InlineKeyboardButton(text="🎧 Собрать плейлист", callback_data="adm_build"),
             InlineKeyboardButton(text="📅 Дедлайн", callback_data="adm_deadline"),
@@ -162,6 +166,13 @@ class Keyboards:
         """Кнопка назад для админ-панели."""
         builder = InlineKeyboardBuilder()
         builder.button(text="⬅️ Назад в панель", callback_data="admin_back")
+        return builder.as_markup()
+
+    def admin_max_duration(self, has_limit: bool) -> InlineKeyboardMarkup:
+        builder = InlineKeyboardBuilder()
+        if has_limit:
+            builder.row(InlineKeyboardButton(text="♾ Убрать ограничение", callback_data="adm_maxdur_clear"))
+        builder.row(InlineKeyboardButton(text="⬅️ Назад в панель", callback_data="admin_back"))
         return builder.as_markup()
 
     def admin_deadline(self, has_deadline: bool) -> InlineKeyboardMarkup:

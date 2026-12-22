@@ -19,14 +19,15 @@ from aiogram.utils.web_app import safe_parse_webapp_init_data
 from builder import get_deadline
 from config import Config
 from database import Database
-from matching import ParsedLine, item_statuses, parse_input, resolve_item, to_search_query
-from spotify import SpotifyClient, SpotifyError, SpotifyRateLimited, Track
+from matching import ParsedLine, is_too_long, item_statuses, parse_input, resolve_item, to_search_query
+from spotify import SpotifyClient, SpotifyError, SpotifyRateLimited, Track, format_duration
 
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 INIT_DATA_MAX_AGE = 24 * 3600     # подпись Telegram действительна сутки
 TRACK_CACHE_TTL = 6 * 3600        # треки из поиска, которые можно добавить по id
+RESTORE_TTL = 60                  # сколько секунд «Вернуть» действует в обход лимита длины
 MAX_TEXT = 6000                   # длина вставленного списка
 
 
@@ -56,6 +57,7 @@ class MiniApp:
         self.spotify = spotify
         self.bot_token = bot_token
         self._tracks: dict[str, tuple[Track, float]] = {}
+        self._deleted: dict[tuple[int, str], float] = {}
         self._locks: dict[int, asyncio.Lock] = {}
 
     # ───────────── служебное ─────────────
@@ -90,6 +92,7 @@ class MiniApp:
         return {
             "songs": [song_json(s) for s in songs],
             "limit": await self.db.get_limit(),
+            "max_sec": await self.db.get_max_duration(),
             "count": len(songs),
             "total_ms": sum(int(s.get("duration_ms") or 0) for s in songs),
             "closed": closed,
@@ -208,7 +211,7 @@ class MiniApp:
                 return self.spotify_error(e)
             note = (note + " " if note else "") + f"Spotify ограничил запросы — обработано {len(items)} из {len(lines)}."
         existing = {s["spotify_uri"] for s in songs if s.get("spotify_uri")}
-        statuses = item_statuses(items, existing)
+        statuses = item_statuses(items, existing, await self.db.get_max_duration())
         out = []
         for it, st in zip(items, statuses):
             out.append({
@@ -231,7 +234,8 @@ class MiniApp:
             songs = await self.db.get_songs(uid)
             existing = {s["spotify_uri"] for s in songs if s.get("spotify_uri")}
             remaining = await self.db.get_limit() - len(songs)
-            to_add, dups, no_room, missing = [], 0, 0, 0
+            max_sec = await self.db.get_max_duration()
+            to_add, dups, no_room, missing, too_long = [], 0, 0, 0, 0
             try:
                 for tid in ids:
                     t = await self.track_by_id(tid)
@@ -240,6 +244,11 @@ class MiniApp:
                         continue
                     if t.uri in existing:
                         dups += 1
+                        continue
+                    # Только что удалённую песню можно вернуть, даже если лимит ввели позже
+                    restored = time.time() - self._deleted.get((uid, t.uri), 0) < RESTORE_TTL
+                    if is_too_long(t.duration_ms, max_sec) and not restored:
+                        too_long += 1
                         continue
                     if len(to_add) >= remaining:
                         no_room += 1
@@ -251,6 +260,7 @@ class MiniApp:
             await self.db.add_songs(uid, to_add, position=position)
         return web.json_response({
             "added": len(to_add), "duplicates": dups, "no_room": no_room, "missing": missing,
+            "too_long": too_long, "max_text": format_duration(max_sec * 1000),
             "state": await self.state(uid),
         })
 
@@ -268,6 +278,10 @@ class MiniApp:
             if song is None:
                 return web.json_response({"deleted": None, "state": await self.state(uid)})
             await self.db.delete_song(song_id, uid)
+            now = time.time()
+            self._deleted = {k: v for k, v in self._deleted.items() if now - v < RESTORE_TTL}
+            if song.get("spotify_uri"):
+                self._deleted[(uid, song["spotify_uri"])] = now
         return web.json_response({"deleted": song_json(song), "state": await self.state(uid)})
 
     async def api_reorder(self, request: web.Request) -> web.Response:

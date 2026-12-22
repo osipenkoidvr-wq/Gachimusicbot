@@ -122,6 +122,23 @@ class Database:
         """Устанавливает новый лимит песен."""
         await self.set_setting("max_songs", str(new_limit))
 
+    async def get_max_duration(self) -> int:
+        """Максимальная длительность одной песни в секундах, 0 — без ограничения."""
+        return int(await self.get_setting("max_duration_sec", "0"))
+
+    async def set_max_duration(self, seconds: int):
+        await self.set_setting("max_duration_sec", str(seconds))
+
+    async def count_longer_than(self, seconds: int) -> int:
+        """Сколько уже добавленных песен длиннее лимита."""
+        if not seconds:
+            return 0
+        async with self.connect() as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM songs WHERE duration_ms / 1000 > ?", (seconds,)
+            ) as cur:
+                return (await cur.fetchone())[0]
+
     async def is_adding_closed(self) -> bool:
         return await self.get_setting("adding_closed", "0") == "1"
 

@@ -29,7 +29,9 @@ from builder import (
 from config import Config
 from database import Database
 from keyboards import Keyboards
-from matching import CONFIDENT, ParsedLine, item_statuses, parse_input, pick_best, resolve_item
+from matching import (
+    ParsedLine, is_too_long, item_statuses, parse_input, parse_max_duration, resolve_item,
+)
 from rich_ui import PLAYLIST_RICH_MAX, playlist_message, review_message
 from spotify import (
     SpotifyClient, SpotifyError, SpotifyRateLimited, Track, format_duration,
@@ -54,6 +56,7 @@ class UserStates(StatesGroup):
     waiting_delete_num = State()      # Ожидание номера песни для удаления
     admin_waiting_limit = State()     # Ожидание нового лимита от админа
     admin_waiting_deadline = State()  # Ожидание даты дедлайна
+    admin_waiting_max_duration = State()  # Ожидание максимальной длины песни
 
 
 # Команды (/admin и т.п.) не считаются вводом в диалоге
@@ -115,7 +118,7 @@ CAPTION_LIMIT = 1024
 
 
 def track_caption(t: Track, header: str = "", variants: Optional[list[dict]] = None,
-                  current: int = -1) -> str:
+                  current: int = -1, max_sec: int = 0) -> str:
     """Подпись карточки трека: название, исполнитель, альбом, год, длительность, ссылка."""
     lines = [header, ""] if header else []
     lines.append(f"🎵 <b>{esc(t.name)}</b>")
@@ -125,6 +128,8 @@ def track_caption(t: Track, header: str = "", variants: Optional[list[dict]] = N
         album += f" ({t.year})"
     lines.append(album)
     lines.append(f"⏱ {t.duration}" + (" · 🅴 explicit" if t.explicit else ""))
+    if is_too_long(t.duration_ms, max_sec):
+        lines.append(f"⛔ Длиннее {format_duration(max_sec * 1000)} — добавить нельзя")
     lines.append(f'🔗 <a href="{html.escape(t.url)}">Открыть в Spotify</a>')
     base = "\n".join(lines)
 
@@ -134,6 +139,8 @@ def track_caption(t: Track, header: str = "", variants: Optional[list[dict]] = N
     for c, v in enumerate(variants):
         year = (v.get("release_date") or "")[:4]
         info = f"{format_duration(v['duration_ms'])}" + (f" · {year}" if year else "")
+        if is_too_long(v["duration_ms"], max_sec):
+            info += " ⛔"
         label = esc(short(f"{v['artists']} — {v['name']}", 42))
         rows.append(f"👉 <b>{c + 1}. {label}</b> · {info}" if c == current else f"{c + 1}. {label} · {info}")
     rows.append("")
@@ -355,6 +362,7 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         await state.clear()
         await state.set_state(UserStates.waiting_for_song)
         remaining = limit - count
+        max_sec = await db.get_max_duration()
         if spotify:
             how = (
                 "Пришли одним сообщением:\n"
@@ -369,7 +377,8 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             )
         await safe_edit(
             call.message,
-            f"🎵 <b>Добавление песен</b>\n\n{how}\n\n📊 Осталось мест: {remaining}/{limit}",
+            f"🎵 <b>Добавление песен</b>\n\n{how}\n\n📊 Осталось мест: {remaining}/{limit}"
+            + (f"\n⏱ Песни не длиннее {format_duration(max_sec * 1000)}" if max_sec and spotify else ""),
             kb.cancel_button(),
         )
         await call.answer()
@@ -524,7 +533,8 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         items, mode = data.get("items") or [], data.get("mode")
         songs = await db.get_songs(user_id)
         existing = {s["spotify_uri"] for s in songs if s.get("spotify_uri")}
-        statuses = item_statuses(items, existing)
+        max_sec = await db.get_max_duration()
+        statuses = item_statuses(items, existing, max_sec)
 
         if Config.RICH_UI:
             savable = sum(1 for st in statuses if st in ("ok", "warn"))
@@ -532,7 +542,7 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             save_count = min(savable, max(remaining, 0)) if remaining is not None else savable
             try:
                 rm = review_message(items, statuses, save_count, remaining,
-                                    data.get("note") or "", data.get("focus"))
+                                    data.get("note") or "", data.get("focus"), max_sec)
                 sent = await send_rich(message, rm, edit)
                 # Старая сводка (если была другим сообщением) больше не нужна
                 old_id = data.get("summary_msg_id")
@@ -554,7 +564,7 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             t = it["cands"][it["sel"]]
             title = esc(short(f"{t['artists']} — {t['name']}", 70))
             dur = format_duration(t["duration_ms"])
-            mark = {"ok": "✅", "warn": "⚠️", "dup": "🔁"}[st]
+            mark = {"ok": "✅", "warn": "⚠️", "dup": "🔁", "long": "⛔"}[st]
             year = (t.get("release_date") or "")[:4]
             lines.append(f"{i}. {mark} {title} · {dur}" + (f" · {year}" if year else ""))
             if st == "warn":
@@ -571,6 +581,8 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             legend.append("❌ — не найдено, не сохранится")
         if "dup" in statuses:
             legend.append("🔁 — уже есть в твоём плейлисте, не сохранится")
+        if "long" in statuses:
+            legend.append(f"⛔ — длиннее {format_duration(max_sec * 1000)}, не сохранится")
         if legend:
             text += "\n\n" + "\n".join(legend)
         text += (
@@ -596,7 +608,7 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
                 entries.append(f"❌ {n}. «{short(it['q'], 30)}» — найти иначе")
             else:
                 t = it["cands"][it["sel"]]
-                mark = {"ok": "✏️", "warn": "⚠️", "dup": "🔁"}[st]
+                mark = {"ok": "✏️", "warn": "⚠️", "dup": "🔁", "long": "⛔"}[st]
                 entries.append(f"{mark} {n}. {short(t['artists'] + ' — ' + t['name'], 40)}")
         markup = kb.summary(entries, save_count)
         if edit:
@@ -608,7 +620,8 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
                          mode: str, edit: bool = False):
         songs = await db.get_songs(user_id)
         existing = {s["spotify_uri"] for s in songs if s.get("spotify_uri")}
-        none = dups = no_room = 0
+        none = dups = no_room = too_long = 0
+        max_sec = await db.get_max_duration()
         saved: list[Track] = []
 
         if await db.is_adding_closed():
@@ -625,6 +638,9 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             if t.uri in existing:
                 dups += 1
                 continue
+            if is_too_long(t.duration_ms, max_sec):
+                too_long += 1
+                continue
             if len(to_add) >= remaining:
                 no_room += 1
                 continue
@@ -634,13 +650,17 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         await db.add_songs(user_id, to_add)
         await state.clear()
 
-        if mode == "single" and (saved or dups or no_room):
+        if mode == "single" and (saved or dups or no_room or too_long):
             it = items[0]
             t = saved[0] if saved else Track.from_dict(it["cands"][it["sel"]])
             if saved:
                 card_head, header = "✅ <b>Добавлено в твой плейлист</b>", f"✅ Добавлено: {esc(t.title)}"
             elif dups:
                 card_head = header = "🔁 <b>Этот трек уже есть в твоём плейлисте</b>"
+            elif too_long:
+                card_head = header = (
+                    f"⛔ <b>Не добавлено: песня длиннее {format_duration(max_sec * 1000)}</b>"
+                )
             else:
                 card_head = header = "❌ <b>Плейлист уже заполнен</b>"
             await show_final_card(message, t, card_head, edit=edit)
@@ -652,6 +672,8 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
                 header += f"\n🔁 Пропущено дублей: {dups}"
             if none:
                 header += f"\n❌ Не найдено: {none}"
+            if too_long:
+                header += f"\n⛔ Длиннее {format_duration(max_sec * 1000)}: {too_long}"
             if no_room:
                 header += f"\n✂️ Не хватило мест: {no_room}"
         await send_menu(message, user_id, header, edit=edit)
@@ -678,6 +700,14 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         except (ValueError, IndexError, KeyError):
             await call.answer("⌛ Устаревшая кнопка", show_alert=True)
             return
+        if data.get("mode") == "single":
+            max_sec = await db.get_max_duration()
+            if is_too_long(item["cands"][c]["duration_ms"], max_sec):
+                # Карточка остаётся: можно выбрать версию короче или искать иначе
+                await call.answer(
+                    f"⛔ Песня длиннее {format_duration(max_sec * 1000)}. "
+                    "Выбери версию короче или другую песню.", show_alert=True)
+                return
         item["sel"], item["confirmed"] = c, True
         await state.set_state(UserStates.reviewing)
         await state.update_data(items=data["items"], focus=i)
@@ -715,7 +745,7 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
 
         current = max(0, min(current, len(item["cands"]) - 1))
         t = Track.from_dict(item["cands"][current])
-        caption = track_caption(t, header, item["cands"], current)
+        caption = track_caption(t, header, item["cands"], current, await db.get_max_duration())
         markup = kb.track_card(i, len(item["cands"]), current, single,
                                selected=-1 if single else item["sel"])
         photo = t.image or NO_COVER
@@ -1002,6 +1032,8 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
                 dl_text += " (прошёл)"
         else:
             dl_text = "не задан"
+        max_sec = await db.get_max_duration()
+        max_text = format_duration(max_sec * 1000) if max_sec else "без лимита"
         search_ok = "✅" if spotify else "❌"
         build_ok = "✅" if spotify and spotify.can_edit_playlists else "❌"
 
@@ -1011,13 +1043,14 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
             f"🎵 Песен: {stats['songs']}" + (f" (из них старых текстом: {stats['legacy']})" if stats['legacy'] else "") + "\n"
             f"⏱ Длительность: {format_duration(stats['duration_ms'], long=True)}\n"
             f"📊 Лимит плейлиста: {limit}\n"
+            f"⏱ Макс. длина песни: {max_text}\n"
             f"⏰ Дедлайн: {dl_text}\n"
             f"📥 Приём песен: {'закрыт 🔒' if closed else 'открыт'}\n"
             f"🎧 Spotify: поиск {search_ok} · сборка плейлиста {build_ok}\n"
             f"🔗 Плейлист: {esc(playlist_url) if playlist_url else 'ещё не создан'}\n\n"
             "Выберите действие:"
         )
-        return text, kb.admin_menu(closed, order_mode)
+        return text, kb.admin_menu(closed, order_mode, max_text)
 
     @dp.message(Command("admin"))
     async def cmd_admin(message: Message, state: FSMContext):
@@ -1131,6 +1164,61 @@ def register_handlers(dp: Dispatcher, db: Database, spotify: Optional[SpotifyCli
         text, markup = await admin_panel()
         await message.answer(f"✅ Лимит изменён на {new_limit} песен!\n\n" + text,
                              reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
+
+    # ── Максимальная длина песни ──
+    @dp.callback_query(F.data == "adm_maxdur")
+    async def adm_max_duration(call: CallbackQuery, state: FSMContext):
+        if not await admin_only(call):
+            return
+        max_sec = await db.get_max_duration()
+        current = format_duration(max_sec * 1000) if max_sec else "без лимита"
+        await state.set_state(UserStates.admin_waiting_max_duration)
+        await safe_edit(
+            call.message,
+            f"⏱ <b>Максимальная длина песни</b>\n\nСейчас: {current}\n\n"
+            "Пришлите минуты или минуты:секунды, например <code>5</code> или <code>5:30</code> "
+            "(от 0:30 до 60:00). <code>0</code> — без ограничения.\n\n"
+            "Песни длиннее нельзя будет добавить ни в боте, ни в Mini App. "
+            "Уже добавленные останутся.",
+            kb.admin_max_duration(bool(max_sec)),
+        )
+        await call.answer()
+
+    async def apply_max_duration(seconds: int) -> str:
+        await db.set_max_duration(seconds)
+        if not seconds:
+            return "✅ Ограничение длины песни снято."
+        text = f"✅ Максимальная длина песни: {format_duration(seconds * 1000)}."
+        longer = await db.count_longer_than(seconds)
+        if longer:
+            text += f"\nℹ️ Уже добавлено песен длиннее: {longer}. Они остались в плейлистах."
+        return text
+
+    @dp.message(UserStates.admin_waiting_max_duration, NOT_COMMAND)
+    async def process_admin_max_duration(message: Message, state: FSMContext):
+        if not is_admin(message.from_user.id):
+            return
+        seconds = parse_max_duration(message.text or "")
+        if seconds is None:
+            await message.answer(
+                "⚠️ Не понял. Пришлите, например, <code>5</code> или <code>5:30</code> "
+                "(от 0:30 до 60:00), <code>0</code> — без ограничения.", parse_mode="HTML")
+            return
+        done = await apply_max_duration(seconds)
+        await state.clear()
+        text, markup = await admin_panel()
+        await message.answer(done + "\n\n" + text, reply_markup=markup, parse_mode="HTML",
+                             disable_web_page_preview=True)
+
+    @dp.callback_query(F.data == "adm_maxdur_clear")
+    async def adm_max_duration_clear(call: CallbackQuery, state: FSMContext):
+        if not await admin_only(call):
+            return
+        done = await apply_max_duration(0)
+        await state.clear()
+        text, markup = await admin_panel()
+        await safe_edit(call.message, done + "\n\n" + text, markup)
+        await call.answer()
 
     @dp.callback_query(F.data == "admin_stats")
     async def admin_stats(call: CallbackQuery):
