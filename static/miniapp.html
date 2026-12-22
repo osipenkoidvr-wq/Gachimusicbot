@@ -444,8 +444,13 @@ function attachSwipe(li, inner) {
 let dragging = null;
 function attachDrag(li, handle) {
   if (!handle) return;
+  // Подстраховка для клиентов без disableVerticalSwipes: касание ≡ целиком наше
+  const own = (e) => { if (e.cancelable) e.preventDefault(); e.stopPropagation(); };
+  handle.addEventListener('touchstart', own, { passive: false });
+  handle.addEventListener('touchmove', own, { passive: false });
   handle.addEventListener('pointerdown', (e) => {
     e.preventDefault();
+    if (dragging) return;
     closeOpenRow();
     const rows = [...$('list').children];
     const from = rows.indexOf(li);
@@ -478,7 +483,7 @@ function attachDrag(li, handle) {
     if (!d || d.pid !== e.pointerId) return;
     dragging = null;
     d.rows.forEach((r) => { r.style.transform = ''; r.classList.remove('shift', 'lifted'); });
-    if (d.to === d.from) return;
+    if (e.type === 'pointercancel' || d.to === d.from) return;   // жест прерван — порядок не меняем
     const ids = state.songs.map((s) => s.id);
     const [moved] = ids.splice(d.from, 1);
     ids.splice(d.to, 0, moved);
@@ -725,7 +730,14 @@ function wire() {
 async function start() {
   wire();
   if (tg) {
-    try { tg.ready(); tg.expand(); tg.setHeaderColor('#0E1013'); tg.setBackgroundColor('#0E1013'); } catch (e) { /* старый клиент */ }
+    // Каждый вызов отдельно: ошибка одного на старом клиенте не должна отменять остальные
+    const call = (name, ...args) => { try { if (tg[name]) tg[name](...args); } catch (e) { /* старый клиент */ } };
+    call('ready');
+    call('expand');
+    // Иначе Telegram сворачивает приложение, когда песню тянут вверх-вниз (Bot API 7.7+)
+    call('disableVerticalSwipes');
+    call('setHeaderColor', '#0E1013');
+    call('setBackgroundColor', '#0E1013');
   }
   if (!INIT) { $('loading').hidden = true; show('outside'); return; }
   try {
