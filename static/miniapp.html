@@ -102,6 +102,9 @@ textarea:focus{border-color:var(--gold)}
 .rv.warn .tt span{color:var(--gold)} .rv.none .tt span,.rv.dup .tt span{color:var(--bad)}
 .act{height:36px;display:inline-flex;align-items:center;padding:0 12px;border-radius:999px;border:1px solid var(--line2);font-size:12px;font-weight:600;white-space:nowrap;flex:none}
 .rv.warn .act{border-color:var(--gold);color:var(--gold)} .rv.none .act,.rv.dup .act{border-color:#5A2A26;color:var(--bad)}
+.rv.long .tt span{color:var(--bad)} .rv.long .act{border-color:#5A2A26;color:var(--bad)}
+.toolong{height:32px;padding:0 10px;display:flex;align-items:center;border-radius:999px;background:var(--bad-bg);color:var(--bad);font-size:12px;font-weight:600;flex:none;white-space:nowrap}
+.res.long .cover,.res.long .tt,.ver.long .cover,.ver.long .tt{opacity:.6}
 .note{margin:8px 20px 0;font-size:13px;color:var(--muted);line-height:1.45}
 
 /* шторка */
@@ -175,6 +178,7 @@ textarea:focus{border-color:var(--gold)}
     <button type="button" role="tab" id="tab-search" aria-selected="true">Поиск</button>
     <button type="button" role="tab" id="tab-list" aria-selected="false">Списком</button>
   </div>
+  <div class="note" id="max-note" hidden></div>
   <div id="pane-search">
     <label class="sr" for="q">Поиск песни</label>
     <div class="search"><svg class="icon dim"><use href="#i-search"/></svg><input id="q" type="search" placeholder="Исполнитель, название или ссылка" autocomplete="off" enterkeyhint="search"></div>
@@ -285,7 +289,9 @@ function plural(n, one, few, many) {
   if (a >= 2 && a <= 4 && (b < 12 || b > 14)) return few;
   return many;
 }
-function dur(ms) { const t = Math.round((ms || 0) / 1000); return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0'); }
+function dur(ms) { const t = Math.floor((ms || 0) / 1000); return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0'); }
+function tooLong(t) { return !!state.max_sec && Math.floor((t.duration_ms || 0) / 1000) > state.max_sec; }
+function maxText() { return dur(state.max_sec * 1000); }
 function total(ms) {
   const m = Math.round((ms || 0) / 60000);
   return m >= 60 ? `${Math.floor(m / 60)} ч ${m % 60} мин` : `${m} мин`;
@@ -364,6 +370,8 @@ function applyState(s) {
 }
 function renderMain() {
   const s = state;
+  $('max-note').hidden = !s.max_sec;
+  $('max-note').textContent = s.max_sec ? `Можно добавить песни не длиннее ${maxText()}` : '';
   const m = $('mosaic');
   m.replaceChildren(...[0, 1, 2, 3].map((i) => {
     const song = s.songs[i];
@@ -550,8 +558,9 @@ function runSearch() {
 function resultRow(t, i) {
   const right = t.in_playlist
     ? el('div', { class: 'added' }, icon('check'), 'В плейлисте')
+    : tooLong(t) ? el('div', { class: 'toolong', text: `Длиннее ${maxText()}` })
     : el('button', { type: 'button', class: 'plus', 'aria-label': 'Добавить «' + t.name + '»', onclick: (e) => addOne(t, e.currentTarget) }, icon('plus'));
-  return el('div', { class: 'res' }, cover(t.image, i),
+  return el('div', { class: 'res' + (!t.in_playlist && tooLong(t) ? ' long' : '') }, cover(t.image, i),
     el('div', { class: 'tt' }, el('b', { class: 'ell', text: t.name }), el('span', { class: 'ell', text: meta(t) })),
     right);
 }
@@ -561,6 +570,7 @@ async function addOne(t, btn) {
     const r = await api('/api/add', { ids: [t.id] });
     if (r.added) { haptic('ok'); toast(`Добавлено: ${t.artists} — ${t.name}`); btn.replaceWith(el('div', { class: 'added' }, icon('check'), 'В плейлисте')); }
     else if (r.duplicates) { toast('Этот трек уже есть в плейлисте'); btn.disabled = false; }
+    else if (r.too_long) { toast(`Песня длиннее ${r.max_text} — добавить нельзя`); runSearch(); }
     else if (r.no_room) { toast('Плейлист заполнен — сначала удали что-нибудь'); btn.disabled = false; }
     else { toast('Не получилось добавить трек'); btn.disabled = false; }
   } catch (e) { btn.disabled = false; fail(e); }
@@ -595,6 +605,7 @@ function statuses() {
     if (it.sel < 0 || !it.cands[it.sel]) return 'none';
     const uri = it.cands[it.sel].uri;
     if (seen.has(uri)) return 'dup';
+    if (tooLong(it.cands[it.sel])) return 'long';
     seen.add(uri);
     return it.weak ? 'warn' : 'ok';
   });
@@ -611,6 +622,7 @@ function renderReview() {
     n('warn') ? el('div', { class: 'chip warn', text: `${n('warn')} проверить` }) : null,
     n('none') ? el('div', { class: 'chip bad', text: `${n('none')} не найдено` }) : null,
     n('dup') ? el('div', { class: 'chip bad', text: `${n('dup')} уже есть` }) : null,
+    n('long') ? el('div', { class: 'chip bad', text: `${n('long')} длиннее ${maxText()}` }) : null,
   ].filter(Boolean));
   $('review').replaceChildren(...review.items.map((it, i) => reviewRow(it, st[i], i)));
   const note = review.note || '';
@@ -627,8 +639,9 @@ function reviewRow(it, st, i) {
   const sub = {
     ok: t ? meta(t) : '', warn: `Проверь версию · запрос «${it.q}»`,
     none: 'Не найдено в Spotify', dup: 'Уже есть в твоём плейлисте — не сохранится',
+    long: t ? `${dur(t.duration_ms)} — длиннее ${maxText()}, не сохранится` : '',
   }[st];
-  const act = { ok: 'Другая версия', warn: 'Проверить', none: 'Искать иначе', dup: 'Другая версия' }[st];
+  const act = { ok: 'Другая версия', warn: 'Проверить', none: 'Искать иначе', dup: 'Другая версия', long: 'Выбрать короче' }[st];
   return el('button', { type: 'button', class: 'rv ' + st, onclick: () => openSheet(i) },
     cover(t && t.image, i),
     el('div', { class: 'tt' }, el('b', { class: 'ell', text: t ? t.name : `«${it.q}»` }), el('span', { class: 'ell', text: sub })),
@@ -642,7 +655,7 @@ async function saveReview() {
   try {
     const r = await api('/api/add', { ids });
     haptic('ok');
-    const extra = [r.duplicates ? `дублей: ${r.duplicates}` : '', r.no_room ? `не хватило мест: ${r.no_room}` : ''].filter(Boolean).join(', ');
+    const extra = [r.duplicates ? `дублей: ${r.duplicates}` : '', r.too_long ? `длиннее ${r.max_text}: ${r.too_long}` : '', r.no_room ? `не хватило мест: ${r.no_room}` : ''].filter(Boolean).join(', ');
     toast(`Добавлено: ${r.added}` + (extra ? ` (${extra})` : ''));
     review = null; $('bulk').value = '';
     show('main');
@@ -656,10 +669,10 @@ function openSheet(i) {
   $('sheet-title').textContent = it.cands.length ? 'Какая версия нужна?' : 'Ничего не нашлось';
   $('sheet-q').textContent = `Ты написал: «${it.q}»`;
   $('versions').replaceChildren(...it.cands.map((c, k) => el('button', {
-    type: 'button', class: 'ver' + (k === it.sel ? ' sel' : ''),
-    onclick: () => { it.sel = k; it.weak = false; haptic('light'); closeSheet(); renderReview(); },
+    type: 'button', class: 'ver' + (k === it.sel ? ' sel' : '') + (tooLong(c) ? ' long' : ''),
+    onclick: () => { if (tooLong(c)) { haptic('error'); return toast(`Песня длиннее ${maxText()} — выбери версию короче`); } it.sel = k; it.weak = false; haptic('light'); closeSheet(); renderReview(); },
   }, cover(c.image, k), el('div', { class: 'tt' }, el('b', { class: 'ell', text: c.name }), el('span', { class: 'ell', text: meta(c) })),
-     k === it.sel ? icon('check') : null)));
+     tooLong(c) ? el('div', { class: 'toolong', text: `Длиннее ${maxText()}` }) : k === it.sel ? icon('check') : null)));
   $('rq').hidden = it.cands.length > 0;
   $('rq-input').value = it.q;
   $('backdrop').hidden = false; $('sheet').hidden = false;
